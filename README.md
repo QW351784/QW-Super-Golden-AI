@@ -57,8 +57,10 @@ python3 count_params.py config.json
 | 范围 | 行数 |
 |---|---:|
 | `modeling_fusion.py`（模型本体） | **686 行** |
-| 全部 Python（模型 + 统计 + 测试 + 训练） | **921 行** |
-| 含 README、配置、许可、训练日志 | **1,597 行** |
+| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`） | **1,722 行** |
+| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`） | **2,642 行** |
+
+`ported/vendor/` 另有 18 个九家参考副本文件，保留原许可，不计入 QW 主体行数。
 
 ## 4. 文件说明
 
@@ -71,7 +73,9 @@ python3 count_params.py config.json
 | `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
 | `count_params.py` | 按公式统计参数量，不分配显存 |
 | `test_forward.py` | 前向/反向/多模态注入/过拟合验证 |
-| `train_tiny.py` | 合成任务真训，产出 `train_log.csv` |
+| `train_tiny.py` | 原始 tiny 过拟合验证，产出 `train_log.csv` |
+| `train_qw.py` | 移植层训练入口（WSD/checkpoint/数据/蒸馏组件） |
+| `ported/` | 九家参考源码、适配器、训练配方与单测 |
 | `ATTRIBUTION.md` | 每个机制的来源与许可说明 |
 | `LICENSE` | Apache-2.0 |
 
@@ -97,15 +101,31 @@ python3 train_tiny.py
 - 权重约 5TB，1.05M KV cache 约 210GB（FP16，24 层 MLA），整机按 **5.2–5.5TB** 准备。
 - 推理建议 **48–64 张 H200/B200**；普通电脑无法加载，适合做教师模型，再蒸馏到 8B/14B 学生。
 
-## 7. 已知限制
+## 7. 移植层（ported/）
+
+九家“能搬”的代码/配方已经落到 `ported/`，不是只写了个清单：
+
+- `ported/vendor/`：DeepSeek、Kimi、GLM、Qwen、MiMo、Step、Nemotron、Gemma、OLMo 的代表性源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
+- `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样。
+- `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板。
+- `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
+
+```bash
+python3 ported/tests/test_ported.py
+python3 train_qw.py --config config_tiny.json --steps 20
+```
+
+默认拒绝构造 >2B 参数的配置，避免普通电脑 OOM；33B/10T 要加 `--force`，且实际需要多卡集群。详细说明见 `ported/README.md`。
+
+## 8. 已知限制
 
 - `modeling_fusion.py` 为了可读性，DeltaNet 与 Mamba-2 用 Python 逐 token 循环；真训必须换 FLA / mamba-ssm 的 CUDA 核。
 - 未实现 KV cache / 增量解码；`use_cache` 目前是占位。
 - FP8/FP4 只在配置与文档里，代码默认 bf16/fp32；量化需接 TransformerEngine。
 - 没有预训练权重，不能直接对话；它是一份“可训练的架构”。
-- 架构借鉴自各家公开论文/配置，代码为原创实现，未复制各家仓库源码；许可证为 Apache-2.0。Kimi、GLM 等为自定义许可，若要用其权重蒸馏，需先确认许可条款。
+- `modeling_fusion.py` 与 `ported/adapters/` 为原创实现；`ported/vendor/` 是九家参考源码副本，保留原许可，不被主体 import。许可证为 Apache-2.0；Kimi、GLM 等为自定义许可，若要用其权重蒸馏，需先确认许可条款。
 
-## 8. 名字
+## 9. 名字
 
 - 中文名：**QW超级黄金AI**
 - 英文名：**QW-Super-Golden-AI**

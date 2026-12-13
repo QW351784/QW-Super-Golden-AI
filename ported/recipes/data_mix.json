@@ -1,0 +1,31 @@
+{
+  "note": "起始配比模板，不是九家官方原值；按实际语料评测再调。",
+  "stages": [
+    {
+      "name": "general_pretrain",
+      "tokens": "8T",
+      "seq_len": 8192,
+      "mix": {"web_clean": 0.52, "code": 0.20, "math": 0.14, "multilingual": 0.10, "books_papers": 0.04}
+    },
+    {
+      "name": "reasoning_anneal",
+      "tokens": "3T",
+      "seq_len": 32768,
+      "mix": {"web_clean": 0.35, "code": 0.25, "math": 0.22, "multilingual": 0.08, "books_papers": 0.10}
+    },
+    {
+      "name": "long_context",
+      "tokens": "2T",
+      "seq_len": 131072,
+      "mix": {"long_docs": 0.45, "code_repos": 0.25, "papers": 0.20, "multilingual": 0.10}
+    },
+    {
+      "name": "sft_agent_safety",
+      "tokens": "1T",
+      "seq_len": 32768,
+      "mix": {"agent_trajectories": 0.35, "code_repair": 0.20, "tool_use": 0.15, "safety": 0.10, "general_sft": 0.20}
+    }
+  ],
+  "dedup": {"exact": true, "minhash": true, "ngram_overlap_threshold": 0.8},
+  "quality_filter": {"min_chars": 200, "max_rep_ratio": 0.3, "language_id_min_conf": 0.9}
+}

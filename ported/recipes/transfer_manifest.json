@@ -1,0 +1,79 @@
+{
+  "target": "QW-Super-Golden-AI",
+  "version": "2026-12-ported",
+  "note": "只记录可搬运的代码/配方。权重、私有数据、完整集群脚本不在九家公开仓库里，不能搬。",
+  "items": [
+    {
+      "source": "OLMo-3.1-32B",
+      "license": "Apache-2.0",
+      "port": ["WSD 调度", "checkpoint 管理", "训练日志", "数据打包接口"],
+      "status": "adapted",
+      "files": ["ported/vendor/OLMo-3.1-32B/train.py", "ported/vendor/OLMo-3.1-32B/init_config.py"],
+      "adapter": "ported/adapters/trainer.py"
+    },
+    {
+      "source": "DeepSeek-V4.1",
+      "license": "MIT",
+      "port": ["MLA 低秩 KV", "DSA 稀疏索引", "Engram", "aux-free 路由", "MTP 损失", "FP8/FP4 配方"],
+      "status": "adapted",
+      "files": ["ported/vendor/DeepSeek-V4.1/model.py", "ported/vendor/DeepSeek-V4.1/engram.py"],
+      "adapter": "ported/adapters/losses.py"
+    },
+    {
+      "source": "Kimi-K3.1 Pro",
+      "license": "Kimi 自定义许可",
+      "port": ["Latent MoE 参数", "KDA 式门控", "长上下文数据配比"],
+      "status": "reference + recipe",
+      "files": ["ported/vendor/Kimi-K3/configuration_kimi_k3.py"],
+      "adapter": "ported/recipes/data_mix.json"
+    },
+    {
+      "source": "GLM-5.3",
+      "license": "GLM 自定义许可",
+      "port": ["跨层共享索引器", "安全/Agent 数据阶段"],
+      "status": "recipe only",
+      "files": ["ported/vendor/GLM-5.3/config.json"],
+      "adapter": "ported/recipes/data_mix.json"
+    },
+    {
+      "source": "Qwen4-35B-A3B",
+      "license": "Apache-2.0",
+      "port": ["Gated DeltaNet 3:1 混合", "256k 词表", "中文/多语数据配比"],
+      "status": "adapted",
+      "files": ["ported/vendor/Qwen4-35B/encoding_qwen4.py", "ported/vendor/Qwen4-35B/processing_qwen4.py"],
+      "adapter": "ported/recipes/data_mix.json"
+    },
+    {
+      "source": "MiMo-V2.6",
+      "license": "以上游 README/许可为准",
+      "port": ["ViT 视觉编码", "音频编码器", "模态 token 注入", "多模态采样"],
+      "status": "adapted",
+      "files": ["ported/vendor/MiMo-V2.6/modeling_mimo_v2.py", "ported/vendor/MiMo-V2.6/configuration_mimo_v2.py"],
+      "adapter": "ported/adapters/data.py"
+    },
+    {
+      "source": "Step-5",
+      "license": "StepFun Model License 1.0",
+      "port": ["head-wise gate", "滑窗 128", "稀疏 indexer 预算", "token 预算"],
+      "status": "adapted",
+      "files": ["ported/vendor/Step-5/model.py"],
+      "adapter": "ported/adapters/losses.py"
+    },
+    {
+      "source": "Nemotron-3.5 Super-VL",
+      "license": "以上游 NVIDIA 许可为准",
+      "port": ["Mamba-2 混合层", "长序列显存/吞吐"],
+      "status": "adapted",
+      "files": ["ported/vendor/Nemotron-3.5-Super-VL/modeling_nemotron_h_omni.py"],
+      "adapter": "modeling_fusion.py"
+    },
+    {
+      "source": "Gemma-4-31B",
+      "license": "Gemma Terms of Use",
+      "port": ["数据清洗", "小模型蒸馏配方"],
+      "status": "recipe only",
+      "files": ["ported/vendor/Gemma-4-31B/config.json"],
+      "adapter": "ported/adapters/losses.py"
+    }
+  ]
+}

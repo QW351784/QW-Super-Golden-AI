@@ -1,0 +1,10 @@
+{
+  "note": "多模态采样模板；QW 的视觉/音频 token 占位见 config.json。",
+  "modalities": {
+    "text": {"weight": 0.70, "source": "data_mix.json"},
+    "image": {"weight": 0.20, "image_size": 448, "patch_size": 16, "max_patches": 4096},
+    "audio": {"weight": 0.10, "sample_rate": 24000, "mel_bins": 128, "tokens_per_second": 25}
+  },
+  "loss_weights": {"text": 1.0, "image": 0.5, "audio": 0.5},
+  "curriculum": ["text_only", "image_text", "audio_text", "image_audio_text"]
+}

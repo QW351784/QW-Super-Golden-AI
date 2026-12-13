@@ -1,0 +1,11 @@
+{
+  "note": "长上下文课程：从 8K 逐步扩到 1.05M，扩窗时同步调 RoPE/YaRN 和数据配比。",
+  "stages": [
+    {"seq_len": 8192, "tokens": "8T", "yarn_factor": 1.0},
+    {"seq_len": 32768, "tokens": "3T", "yarn_factor": 2.0},
+    {"seq_len": 131072, "tokens": "2T", "yarn_factor": 4.0},
+    {"seq_len": 524288, "tokens": "1T", "yarn_factor": 8.0},
+    {"seq_len": 1050000, "tokens": "0.5T", "yarn_factor": 16.02}
+  ],
+  "data": {"long_docs_ratio": 0.45, "code_repos_ratio": 0.25, "papers_ratio": 0.20, "multilingual_ratio": 0.10}
+}
