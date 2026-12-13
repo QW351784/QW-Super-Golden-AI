@@ -1,0 +1,112 @@
+# QW超级黄金AI（QW-Super-Golden-AI）
+
+**一句话**：把九家开源模型最强的一项机制，装进同一个 **10T 总参 / 120B 激活 / 1.05M 上下文** 的骨架里。
+
+> 重要：这不是“把九个权重平均/拼接”的产物。九家的注意力类型、专家数、词表、张量形状互不兼容，权重无法直接合并。这里是**架构级融合**：一套代码同时具备各家最强机制；当前**没有预训练权重，不能直接对话**，它是可训练、可蒸馏的参考实现。
+
+## 1. 规模账
+
+| 项目 | 数值 |
+|---|---|
+| 总参数 | **9,998.42B（约 10T）** |
+| 每 token 激活（纯文本） | **120.01B** |
+| 每 token 激活（含视觉/音频/MTP） | 122.28B |
+| 最大上下文 | **1,050,000（1.05M）** |
+| 最大输出 | 128K |
+| 4bit 权重 | **约 5TB** |
+| 层数 | 96 层 = 24 MLA + 48 DeltaNet + 24 Mamba-2 |
+| MoE | 1044 个路由专家，top-7 + 1 个共享专家 |
+| 专家中间维 / latent | 8175 / 4096 |
+| 词表 | 256,000 |
+| Engram | 20M 词表 × 8 头 × 256 维，2 层 |
+| 多模态 | ViT 28 层 / 1280 宽；音频 24kHz、128 mel、6 层 |
+| MTP | 2 层 |
+
+复现命令：
+
+```bash
+python3 count_params.py config.json
+```
+
+输出应为：
+
+```
+层构成：MLA 24 / DeltaNet 48 / Mamba-2 24 / MoE 94 / Dense 2
+总参数：9998.42B
+每 token 激活（纯文本）：120.01B
+```
+
+## 2. 九家怎么合并
+
+| 来源 | 最强项 | 在 QW 里的落点 |
+|---|---|---|
+| **DeepSeek-V4.1** | 同智能成本最低 | MLA 低秩 KV、DSA top-k 稀疏索引、Engram n-gram 记忆、aux-free MoE 路由、MTP、FP8/FP4 配方 |
+| **Kimi-K3.1 Pro** | 开源智能上限 | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
+| **GLM-5.3** | 网络安全第一 | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
+| **Qwen4-35B** | 中文 + 单卡 + 1M | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
+| **MiMo-V2.6** | 全模态第一 | ViT + 音频编码器 + 独立模态 token 路由 |
+| **Step-5** | 同智能最省 token | head-wise attention gate、滑窗 128、fp32 残差、稀疏 indexer 预算控制 |
+| **Nemotron-3.5** | 长序列显存/吞吐 | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
+| **Gemma-4-31B** | 单卡通用智能 | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
+| **OLMo-3.1** | 全流程可复现 | 全开源数据、每 10B token 存 checkpoint、训练日志与评测全公开 |
+
+结构比例：**96 层 = 48 × Gated DeltaNet + 24 × Mamba-2 + 24 × MLA**；前 2 层 dense MLP，后 94 层 MoE（1044 专家，top-7，1 共享专家，latent 4096）。
+
+## 3. 代码行数
+
+| 范围 | 行数 |
+|---|---:|
+| `modeling_fusion.py`（模型本体） | **686 行** |
+| 全部 Python（模型 + 统计 + 测试 + 训练） | **921 行** |
+| 含 README、配置、许可、训练日志 | **1,597 行** |
+
+## 4. 文件说明
+
+| 文件 | 用途 |
+|---|---|
+| `config.json` | **10T 主配置**（默认，120B 激活 / 1.05M 上下文） |
+| `config_10t.json` | 与 `config.json` 相同的 10T 配置，便于按名字取用 |
+| `config_33b.json` | 33B 原型配置（用于小规模验证） |
+| `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |
+| `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
+| `count_params.py` | 按公式统计参数量，不分配显存 |
+| `test_forward.py` | 前向/反向/多模态注入/过拟合验证 |
+| `train_tiny.py` | 合成任务真训，产出 `train_log.csv` |
+| `ATTRIBUTION.md` | 每个机制的来源与许可说明 |
+| `LICENSE` | Apache-2.0 |
+
+## 5. 快速验证
+
+```bash
+# 1) 看 10T 参数账
+python3 count_params.py config.json
+
+# 2) 看 tiny 模型能否前向/反向
+python3 test_forward.py
+
+# 3) 看 tiny 模型能否学习
+python3 train_tiny.py
+```
+
+`test_forward.py` 的预期输出：145 个参数张量有梯度，过拟合 30 步 loss 从 28.451 降到 0.000，纯文本/单图/单音频前向均 OK。
+
+## 6. 训练与硬件
+
+- 目标训练量：15–20T tokens；长上下文阶段 8K → 32K → 128K → 512K → 1.05M。
+- 1000×H100（40% MFU）约 **10 个月**；10000×H100 约 **1 个月**。
+- 权重约 5TB，1.05M KV cache 约 210GB（FP16，24 层 MLA），整机按 **5.2–5.5TB** 准备。
+- 推理建议 **48–64 张 H200/B200**；普通电脑无法加载，适合做教师模型，再蒸馏到 8B/14B 学生。
+
+## 7. 已知限制
+
+- `modeling_fusion.py` 为了可读性，DeltaNet 与 Mamba-2 用 Python 逐 token 循环；真训必须换 FLA / mamba-ssm 的 CUDA 核。
+- 未实现 KV cache / 增量解码；`use_cache` 目前是占位。
+- FP8/FP4 只在配置与文档里，代码默认 bf16/fp32；量化需接 TransformerEngine。
+- 没有预训练权重，不能直接对话；它是一份“可训练的架构”。
+- 架构借鉴自各家公开论文/配置，代码为原创实现，未复制各家仓库源码；许可证为 Apache-2.0。Kimi、GLM 等为自定义许可，若要用其权重蒸馏，需先确认许可条款。
+
+## 8. 名字
+
+- 中文名：**QW超级黄金AI**
+- 英文名：**QW-Super-Golden-AI**
+- 代码仓库：`https://github.com/QW351784/QW-Super-Golden-AI`

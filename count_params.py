@@ -1,0 +1,117 @@
+"""按公式统计 Fusion 配置的参数量（不真正分配 34B 参数）。"""
+
+import json
+import sys
+
+from modeling_fusion import FusionConfig
+
+
+def count(cfg: FusionConfig):
+    d = cfg.hidden_size
+    H = cfg.num_attention_heads
+    rope = cfg.qk_rope_head_dim
+    nope = cfg.head_dim - rope
+    parts = {}
+
+    parts["词嵌入(与lm_head/MTP共享)"] = cfg.vocab_size * d
+
+    mla = (
+        d * cfg.q_lora_rank
+        + cfg.q_lora_rank * H * cfg.head_dim
+        + d * (cfg.kv_lora_rank + rope)
+        + cfg.kv_lora_rank * H * (nope + cfg.v_head_dim)
+        + H * cfg.v_head_dim * d
+        + d * H  # head-wise gate
+        + H      # sink
+    )
+    parts["MLA（每层）"] = mla
+    parts["索引器（全局共享1个）"] = d * cfg.index_n_heads * cfg.index_head_dim + d * cfg.index_head_dim
+    delta = (
+        d * H * cfg.delta_head_dim * 2
+        + d * H * cfg.delta_head_dim
+        + 2 * d * H
+        + d * cfg.conv_kernel
+        + H * cfg.delta_head_dim * d
+    )
+    parts["Gated DeltaNet（每层）"] = delta
+    d_inner = d * cfg.mamba_expand
+    mamba = (
+        d * (2 * d_inner + 3 * cfg.mamba_heads)
+        + d_inner * cfg.mamba_conv_kernel
+        + d_inner * d
+        + 3 * cfg.mamba_heads
+    )
+    parts["Mamba-2（每层）"] = mamba
+    dense = d * cfg.intermediate_size * 3
+    parts["Dense MLP（每层）"] = dense
+    moe = (
+        d * cfg.n_routed_experts
+        + 2 * d * cfg.moe_latent_size
+        + cfg.n_routed_experts * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
+        + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
+    )
+    parts["MoE（每层）"] = moe
+    parts["Engram（每层）"] = cfg.engram_vocab_size * cfg.engram_n_heads * cfg.engram_head_dim + cfg.engram_n_heads * cfg.engram_head_dim * d
+
+    n_mla = sum(1 for t in cfg.attn_types if t == "mla")
+    n_delta = sum(1 for t in cfg.attn_types if t == "delta")
+    n_mamba = sum(1 for t in cfg.attn_types if t == "mamba")
+    n_moe = sum(cfg.moe_layers)
+    n_dense = cfg.num_hidden_layers - n_moe
+
+    total = parts["词嵌入(与lm_head/MTP共享)"] + parts["索引器（全局共享1个）"]
+    total += mla * n_mla + delta * n_delta + mamba * n_mamba
+    total += dense * n_dense + moe * n_moe
+    total += parts["Engram（每层）"] * len(cfg.engram_layer_ids)
+
+    # MTP：2 层，每层 proj(2d->d) + 一个 Delta block + dense MLP
+    mtp = 2 * (2 * d * d + delta + dense)
+    total += mtp
+
+    # 视觉
+    dv = cfg.vision_config.hidden_size
+    vblk = 4 * dv * dv + 2 * dv * cfg.vision_config.intermediate_size
+    vision = (
+        3 * dv * cfg.vision_config.patch_size ** 2
+        + cfg.vision_config.max_num_patches * dv
+        + vblk * cfg.vision_config.num_hidden_layers
+        + dv * cfg.vision_config.merge_size ** 2 * dv
+        + dv * d
+    )
+    # 音频
+    da = cfg.audio_config.hidden_size
+    ablks = cfg.audio_config.num_hidden_layers
+    audio = (
+        cfg.audio_config.mel_bins * da * cfg.audio_config.conv_kernel
+        + da * da * cfg.audio_config.conv_kernel
+        + ablks * (4 * da * da + 2 * da * cfg.audio_config.intermediate_size)
+        + da * d
+    )
+    total += vision + audio
+    parts["视觉 ViT（整体）"] = vision
+    parts["音频编码器（整体）"] = audio
+    parts["MTP（2层）"] = mtp
+
+    active = parts["索引器（全局共享1个）"]
+    active += mla * n_mla + delta * n_delta + mamba * n_mamba
+    per_moe_active = (
+        d * cfg.n_routed_experts
+        + 2 * d * cfg.moe_latent_size
+        + cfg.num_experts_per_tok * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
+        + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
+    )
+    active += per_moe_active * n_moe + dense * n_dense
+    active_all = active + vision + audio + mtp
+    return total, active, active_all, parts, (n_mla, n_delta, n_mamba, n_moe, n_dense)
+
+
+if __name__ == "__main__":
+    cfg = FusionConfig.from_json(sys.argv[1] if len(sys.argv) > 1 else "config.json")
+    total, active, active_all, parts, stats = count(cfg)
+    print(f"层构成：MLA {stats[0]} / DeltaNet {stats[1]} / Mamba-2 {stats[2]} / MoE {stats[3]} / Dense {stats[4]}")
+    print(f"总参数：{total/1e9:.2f}B")
+    print(f"每 token 激活（纯文本）：{active/1e9:.2f}B")
+    print(f"每 token 激活（含视觉/音频/MTP）：{active_all/1e9:.2f}B")
+    print("-" * 52)
+    for k, v in parts.items():
+        print(f"{k:<28}{v/1e6:>10.2f} M")
