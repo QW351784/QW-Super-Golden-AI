@@ -1,0 +1,5 @@
+来源仓库：https://huggingface.co/moonshotai/Kimi-K3.1-Pro
+commit sha：80aff651e9b2d2f5b9f70f92a0a7a77054418e16
+最后更新：2026-11-25T03:03:38.000Z
+下载时间：2026-12-13 16:43
+说明：仅含代码/配置/分词器，不含权重。

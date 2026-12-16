@@ -1,0 +1,41 @@
+{
+  "note": "DFlash 风格块投机解码模板。20x 是 MiMo 官方对 UltraSpeed 服务模式的声明（API/Desktop），不是本仓库 CPU 实测。",
+  "source": "MiMo-V2.6-Pro-RL/dflash/config.json (MIT)",
+  "mimo_pro_reference": {
+    "num_hidden_layers": 5,
+    "sliding_window": 1024,
+    "block_size": 8,
+    "target_layer_ids": [0, 15, 31, 47, 69],
+    "mask_token_id": 151675,
+    "num_anchors": 4096,
+    "loss_decay_gamma": 7.0,
+    "attention_value_scale": 0.612,
+    "attention_sink_bias": true,
+    "predict_tokens_per_forward": 7
+  },
+  "mimo_flash_reference": {
+    "num_hidden_layers": 5,
+    "sliding_window": 1024,
+    "block_size": 8,
+    "target_layer_ids": [0, 11, 23, 35, 47],
+    "mask_token_id": 151675,
+    "num_anchors": 4096
+  },
+  "qw_10t_template": {
+    "num_target_layers": 96,
+    "num_draft_layers": 5,
+    "target_layer_ids": [1, 24, 47, 70, 93],
+    "block_size": 8,
+    "sliding_window": 1024,
+    "num_anchors": 4096,
+    "note": "QW 10T 的 draft 需按 8192 hidden 另训；这只是按 dflash.py 规则算出的层号。",
+    "verify": "greedy block verification via ported/adapters/speculative.py:speculative_verify"
+  },
+  "reported_acceptance": {
+    "coding": 6.30,
+    "math_reasoning": 5.56,
+    "agent": 4.29,
+    "max_observed": 7.14,
+    "source": "https://mimo.mi.com/docs/zh-CN/news/latest/1000tps"
+  }
+}

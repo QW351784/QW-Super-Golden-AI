@@ -57,10 +57,10 @@ python3 count_params.py config.json
 | 范围 | 行数 |
 |---|---:|
 | `modeling_fusion.py`（模型本体） | **686 行** |
-| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`） | **1,722 行** |
-| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`） | **2,642 行** |
+| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`） | **1,946 行** |
+| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`） | **2,990 行** |
 
-`ported/vendor/` 另有 18 个九家参考副本文件，保留原许可，不计入 QW 主体行数。
+`ported/vendor/` 另有 85 个九家参考副本文件（29 个 Python 文件约 18,601 行），保留原许可，不计入 QW 主体行数。
 
 ## 4. 文件说明
 
@@ -105,8 +105,8 @@ python3 train_tiny.py
 
 九家“能搬”的代码/配方已经落到 `ported/`，不是只写了个清单：
 
-- `ported/vendor/`：DeepSeek、Kimi、GLM、Qwen、MiMo、Step、Nemotron、Gemma、OLMo 的代表性源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
-- `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样。
+- `ported/vendor/`：DeepSeek、Kimi（K3.1 Pro 多模态处理器 + K3 modeling）、GLM、Qwen、MiMo（Pro/Flash + `dflash/` 投机解码 + `audio_tokenizer/`）、Step、Nemotron、Gemma、OLMo 的源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
+- `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码（`speculative.py`）。
 - `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 

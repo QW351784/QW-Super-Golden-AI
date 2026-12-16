@@ -10,6 +10,13 @@ from .losses import (
     modality_loss_weights,
 )
 from .trainer import TrainConfig, Trainer
+from .speculative import (
+    BlockDraftHead,
+    AcceptanceTracker,
+    build_target_layer_ids,
+    extract_context_feature,
+    speculative_verify,
+)
 
 __all__ = [
     "WSDScheduler",
@@ -28,4 +35,9 @@ __all__ = [
     "modality_loss_weights",
     "TrainConfig",
     "Trainer",
+    "BlockDraftHead",
+    "AcceptanceTracker",
+    "build_target_layer_ids",
+    "extract_context_feature",
+    "speculative_verify",
 ]

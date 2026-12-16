@@ -24,13 +24,15 @@ ported/
 │   ├── checkpoint.py     # 原子 checkpoint / latest / 清理
 │   ├── data.py           # 合成数据 + packed token memmap
 │   ├── losses.py         # 蒸馏 / aux-free bias / MoE 统计 / token 预算
+│   ├── speculative.py    # DFlash 风格块投机解码：层号选择/上下文抽取/块验证/接受率统计
 │   └── trainer.py        # 最小训练循环
 ├── recipes/
 │   ├── transfer_manifest.json
 │   ├── data_mix.json
 │   ├── training_10t.json
 │   ├── long_context.json
-│   └── multimodal.json
+│   ├── multimodal.json
+│   └── speculative.json  # DFlash 模板：5 层 SWA、block 8、QW 96 层对应 target_layer_ids
 ├── vendor/               # 九家代表性源码副本（带 SOURCE.md / LICENSE）
 └── tests/test_ported.py
 ```
@@ -59,10 +61,10 @@ python3 train_qw.py --config config_tiny.json --data tokens.bin --seq-len 512 --
 |---|---|---|
 | OLMo-3.1 | WSD 调度、checkpoint、日志、数据打包接口 | 已适配 |
 | DeepSeek-V4.1 | MLA/DSA/Engram 对照、aux-free 路由、MTP、FP8 配方 | 已适配/参考 |
-| Kimi-K3.1 Pro | Latent MoE 参数、KDA 门控、长上下文配比 | 参考 + 配方 |
+| Kimi-K3.1 Pro | Latent MoE、KDA+MLA 混合、**多模态处理器/MoonViT 视觉处理**、XTML 编码、长上下文配比 | 已适配/参考 + 配方 |
 | GLM-5.3 | 跨层共享索引器、安全/Agent 数据阶段 | 仅配方（仓库无 Python 代码） |
 | Qwen4-35B | Gated DeltaNet、256k 词表、中文配比 | 已适配/配方 |
-| MiMo-V2.6 | ViT、音频编码器、模态 token 注入、多模态采样 | 已适配 |
+| MiMo-V2.6 Pro/Flash | ViT、AudioTokenizer、模态 token、多模态采样、**DFlash 投机解码**（`dflash/dflash.py` 5 层 SWA、block 8） | 已适配 |
 | Step-5 | head-wise gate、滑窗、稀疏 indexer、token 预算 | 已适配 |
 | Nemotron-3.5 | Mamba-2 混合层 | 已适配 |
 | Gemma-4-31B | 数据清洗、小模型蒸馏配方 | 仅配方（仓库无 Python 代码） |
@@ -71,4 +73,5 @@ python3 train_qw.py --config config_tiny.json --data tokens.bin --seq-len 512 --
 
 - QW 主体：Apache-2.0。
 - `ported/vendor/` 下每个目录保留上游 `LICENSE` 或 `SOURCE.md` 说明；这些文件不改变原许可，也不代表 QW 主体采用该许可。
+- MiMo-V2.6 的 DFlash 代码来自其 MIT 仓库；Kimi 为自定义许可，只作参考不改许可。
 - 若要蒸馏 Kimi/GLM/Step/Nemotron/Gemma 的权重，先看各自许可条款。

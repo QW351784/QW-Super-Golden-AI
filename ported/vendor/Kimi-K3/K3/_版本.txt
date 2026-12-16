@@ -1,0 +1,5 @@
+来源仓库：https://huggingface.co/moonshotai/Kimi-K3
+commit sha：0352df43ab9ad7b90c37b473adbcdda2d4a7a66b
+最后更新：2026-12-01T13:24:46.000Z
+下载时间：2026-12-13 16:43
+说明：仅含代码/配置/分词器，不含权重。

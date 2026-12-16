@@ -1,0 +1,173 @@
+"""DFlash 风格块级投机解码适配器。
+
+搬自 MiMo-V2.6 `dflash/`（5 层 SWA drafter、block_size=8、读取目标模型 5 层隐状态）：
+- 目标模型一次前向给出 K+1 个位置的 logits；
+- draft 模型一次前向并行提出 K 个 token；
+- 验证器做贪心接受：从前往后匹配，首个不匹配位置用目标模型 token 修正并停止；
+- 全部匹配则额外接受一个 bonus token。
+
+这里的 `BlockDraftHead` 是 CPU 可跑的教学版结构，不是 MiMo 权重的复刻；
+`target_layer_ids` / `extract_context_feature` / 验证逻辑与 MiMo dflash.py 同口径。
+"""
+
+from __future__ import annotations
+
+from typing import List, Sequence
+
+import torch
+import torch.nn as nn
+
+
+def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> List[int]:
+    """与 MiMo dflash.py 相同的目标层选取规则。"""
+    num_target_layers = int(num_target_layers)
+    num_draft_layers = int(num_draft_layers)
+    if num_draft_layers <= 0:
+        raise ValueError("num_draft_layers must be positive")
+    if num_draft_layers == 1:
+        return [num_target_layers // 2]
+    start = 1
+    end = num_target_layers - 3
+    span = end - start
+    return [
+        int(round(start + (i * span) / (num_draft_layers - 1)))
+        for i in range(num_draft_layers)
+    ]
+
+
+def extract_context_feature(
+    hidden_states: Sequence[torch.Tensor],
+    layer_ids: Sequence[int],
+    offset: int = 1,
+) -> torch.Tensor:
+    """按层号抽取隐状态并沿特征维拼接；offset=1 表示 hidden_states[0] 是 embedding。"""
+    selected = [hidden_states[int(layer_id) + int(offset)] for layer_id in layer_ids]
+    return torch.cat(selected, dim=-1)
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+class BlockDraftHead(nn.Module):
+    """简化版 DFlash drafter：K 个 mask 查询并行出 K 个 token 的 logits。
+
+    输入：
+      target_hidden: [B, N, context_layers * hidden_size]（来自目标模型若干层拼接）
+      noise_embedding: [B, K, hidden_size]（K 个 mask/噪声查询）
+    输出：
+      logits: [B, K, vocab_size]
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        vocab_size: int,
+        num_layers: int = 5,
+        num_heads: int = 8,
+        block_size: int = 8,
+        context_layers: int = 5,
+        intermediate_size: int | None = None,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError("hidden_size must be divisible by num_heads")
+        self.hidden_size = int(hidden_size)
+        self.block_size = int(block_size)
+        self.fc = nn.Linear(int(context_layers) * self.hidden_size, self.hidden_size, bias=False)
+        self.hidden_norm = _RMSNorm(self.hidden_size)
+        self.noise_embed = nn.Parameter(torch.zeros(1, self.block_size, self.hidden_size))
+        nn.init.trunc_normal_(self.noise_embed, std=0.02)
+        self.layers = nn.ModuleList([
+            nn.TransformerDecoderLayer(
+                d_model=self.hidden_size,
+                nhead=int(num_heads),
+                dim_feedforward=int(intermediate_size or self.hidden_size * 2),
+                dropout=float(dropout),
+                batch_first=True,
+                norm_first=True,
+            )
+            for _ in range(int(num_layers))
+        ])
+        self.norm = _RMSNorm(self.hidden_size)
+        self.lm_head = nn.Linear(self.hidden_size, int(vocab_size), bias=False)
+
+    def forward(self, target_hidden: torch.Tensor, noise_embedding: torch.Tensor | None = None):
+        b, _, _ = target_hidden.shape
+        if noise_embedding is None:
+            noise_embedding = self.noise_embed.expand(b, -1, -1)
+        k = noise_embedding.shape[1]
+        if k > self.block_size:
+            raise ValueError(f"draft block length {k} exceeds block_size {self.block_size}")
+        memory = self.hidden_norm(self.fc(target_hidden))
+        x = noise_embedding
+        # 块内不做因果 mask（DFlash 是并行块预测），上下文与块内互相可见
+        for layer in self.layers:
+            x = layer(x, memory)
+        return self.lm_head(self.norm(x))
+
+
+def speculative_verify(target_logits: torch.Tensor, draft_tokens: torch.Tensor):
+    """贪心验证。
+
+    target_logits: [B, K+1, V]；第 i 个位置验证 draft_tokens[:, i]，最后一位是 bonus。
+    draft_tokens: [B, K]。
+    返回 (accepted_ids, accepted_len)：
+      accepted_ids: list[list[int]]，每个样本接受的 token（含修正 token 或 bonus）
+      accepted_len: [B]，接受的 draft token 数（不含修正/bonus）
+    """
+    if target_logits.ndim != 3:
+        raise ValueError("target_logits must be [B, K+1, V]")
+    if draft_tokens.ndim != 2:
+        raise ValueError("draft_tokens must be [B, K]")
+    b, k = draft_tokens.shape
+    if target_logits.shape[0] != b or target_logits.shape[1] != k + 1:
+        raise ValueError("target_logits shape mismatch")
+    pred = target_logits.argmax(dim=-1)  # [B, K+1]
+    accepted_ids: List[List[int]] = []
+    accepted_len: List[int] = []
+    for bi in range(b):
+        out: List[int] = []
+        n = 0
+        for i in range(k):
+            if int(pred[bi, i]) == int(draft_tokens[bi, i]):
+                out.append(int(draft_tokens[bi, i]))
+                n += 1
+            else:
+                out.append(int(pred[bi, i]))
+                break
+        else:
+            out.append(int(pred[bi, k]))  # bonus
+        accepted_ids.append(out)
+        accepted_len.append(n)
+    return accepted_ids, accepted_len
+
+
+class AcceptanceTracker:
+    """统计平均接受长度（MiMo 报告 Coding 6.30 / Math 5.56 / Agent 4.29）。"""
+
+    def __init__(self):
+        self.total_draft = 0
+        self.total_accepted = 0
+        self.steps = 0
+
+    def update(self, accepted_len: Sequence[int]):
+        for n in accepted_len:
+            self.total_accepted += int(n)
+            self.steps += 1
+
+    @property
+    def mean_accepted(self) -> float:
+        return self.total_accepted / max(1, self.steps)
+
+    @property
+    def mean_tokens_per_forward(self) -> float:
+        """目标模型每前向平均产出 token 数 = 接受长度 + 修正/bonus 1 个。"""
+        return self.mean_accepted + 1.0

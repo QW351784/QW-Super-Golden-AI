@@ -9,7 +9,7 @@
 | Latent MoE / KDA 门控 | Kimi-K3 | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |
-| ViT / 音频编码器 / 模态 token 路由 | MiMo-V2.6 | MIT | `modeling_fusion.py`、`ported/adapters/data.py` |
+| ViT / 音频编码器 / 模态 token 路由 / DFlash 块投机解码 | MiMo-V2.6 | MIT | `modeling_fusion.py`、`ported/adapters/data.py`、`ported/adapters/speculative.py` |
 | head-wise gate / 滑窗 / fp32 残差 | Step-5 | StepFun Model License 1.0 | `modeling_fusion.py`、`ported/adapters/losses.py` |
 | Mamba-2 混合层 | Nemotron-3.5 | OpenMDW 1.1 | `modeling_fusion.py` |
 | 数据清洗与蒸馏配方 | Gemma-4 | Gemma Terms of Use | `ported/recipes/`、`ported/adapters/losses.py` |

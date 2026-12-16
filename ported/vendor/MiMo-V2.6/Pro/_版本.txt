@@ -1,0 +1,5 @@
+来源仓库：https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL
+commit sha：c8cea722e6b03e0358b9e0ae3684b6d9c6fa01e8
+最后更新：2026-11-27T12:01:42.000Z
+下载时间：2026-12-13 16:43
+说明：仅含代码/配置/分词器，不含权重。
