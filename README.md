@@ -40,7 +40,7 @@ python3 count_params.py config.json
 
 | 来源 | 最强项 | 在 QW 里的落点 |
 |---|---|---|
-| **DeepSeek-V4.1** | 同智能成本最低 | MLA 低秩 KV、DSA top-k 稀疏索引、Engram n-gram 记忆、aux-free MoE 路由、MTP、FP8/FP4 配方 |
+| **DeepSeek-V4.1-Flash-1214** | 同智能成本最低 | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache、Engram n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机（block 5 / Markov 偏置 / 置信度头）、FP8+FP4 配方 |
 | **Kimi-K3.1 Pro** | 开源智能上限 | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
 | **GLM-5.3** | 网络安全第一 | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
 | **Qwen4-35B** | 中文 + 单卡 + 1M | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
@@ -57,10 +57,10 @@ python3 count_params.py config.json
 | 范围 | 行数 |
 |---|---:|
 | `modeling_fusion.py`（模型本体） | **686 行** |
-| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`） | **1,946 行** |
-| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`） | **2,990 行** |
+| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`，15 个文件） | **2,024 行** |
+| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`，34 个文件） | **3,187 行** |
 
-`ported/vendor/` 另有 85 个九家参考副本文件（29 个 Python 文件约 18,601 行），保留原许可，不计入 QW 主体行数。
+`ported/vendor/` 另有 113 个参考副本文件（其中 36 个 Python 文件共 21,720 行，含 DeepSeek-V4.1-Flash-1214 的 9 个 Python 文件 4,615 行），保留原许可，不计入 QW 主体行数。
 
 ## 4. 文件说明
 
@@ -105,9 +105,9 @@ python3 train_tiny.py
 
 九家“能搬”的代码/配方已经落到 `ported/`，不是只写了个清单：
 
-- `ported/vendor/`：DeepSeek、Kimi（K3.1 Pro 多模态处理器 + K3 modeling）、GLM、Qwen、MiMo（Pro/Flash + `dflash/` 投机解码 + `audio_tokenizer/`）、Step、Nemotron、Gemma、OLMo 的源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
-- `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码（`speculative.py`）。
-- `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板。
+- `ported/vendor/`：DeepSeek（已升级到 2026-12-14 的 **V4.1-Flash-1214**，含 `inference/`、`encoding/`、`vision.py`）、Kimi（K3.1 Pro 多模态处理器 + K3 modeling）、GLM、Qwen、MiMo（Pro/Flash + `dflash/` 投机解码 + `audio_tokenizer/`）、Step、Nemotron、Gemma、OLMo 的源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
+- `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码 + DSpark 草稿布局/Markov 偏置/置信度头（`speculative.py`）。
+- `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板；`speculative.json` 记了 MiMo DFlash 与 DeepSeek 1214 DSpark 原值，`acceleration.json` 记了 25 条加速招数与 QW 状态。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 
 ```bash

@@ -1,10 +1,16 @@
-"""DFlash 风格块级投机解码适配器。
+"""DFlash / DSpark 风格块级投机解码适配器。
 
 搬自 MiMo-V2.6 `dflash/`（5 层 SWA drafter、block_size=8、读取目标模型 5 层隐状态）：
 - 目标模型一次前向给出 K+1 个位置的 logits；
 - draft 模型一次前向并行提出 K 个 token；
 - 验证器做贪心接受：从前往后匹配，首个不匹配位置用目标模型 token 修正并停止；
 - 全部匹配则额外接受一个 bonus token。
+
+另搬 DeepSeek-V4.1-Flash-1214 `inference/model.py` 的 DSpark 前向组件（MIT）：
+- `build_dspark_draft_ids`：DSpark 草稿输入布局（锚 token + block_size-1 个 noise token）；
+- `DSparkMarkovHead`：低秩 Markov 偏置（embed vocab→rank，head rank→vocab），逐位置加到草稿 logits；
+- `DSparkConfidenceHead`：拼接 draft hidden 与 Markov embedding 输出标量置信度；
+- 官方只提供草稿前向，接受循环仍由本文件的 `speculative_verify` 完成。
 
 这里的 `BlockDraftHead` 是 CPU 可跑的教学版结构，不是 MiMo 权重的复刻；
 `target_layer_ids` / `extract_context_feature` / 验证逻辑与 MiMo dflash.py 同口径。
@@ -112,6 +118,54 @@ class BlockDraftHead(nn.Module):
         for layer in self.layers:
             x = layer(x, memory)
         return self.lm_head(self.norm(x))
+
+
+def build_dspark_draft_ids(
+    anchor_ids: torch.Tensor,
+    block_size: int = 5,
+    noise_token_id: int = 128799,
+) -> torch.Tensor:
+    """DeepSeek-V4.1-Flash-1214 DSpark 草稿输入：首位置是锚 token，其余填 noise token。
+
+    anchor_ids: [B]；返回 [B, block_size]。
+    """
+    anchor_ids = torch.as_tensor(anchor_ids)
+    if anchor_ids.ndim != 1:
+        raise ValueError("anchor_ids must be [B]")
+    block_size = int(block_size)
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    out = anchor_ids.new_full((anchor_ids.shape[0], block_size), int(noise_token_id))
+    out[:, 0] = anchor_ids
+    return out
+
+
+class DSparkMarkovHead(nn.Module):
+    """DSpark 低秩 Markov 偏置头（官方 vocab→256→vocab 结构）。
+
+    返回 (logits_bias, markov_embedding)：bias 加到草稿 logits 上，
+    embedding 供 `DSparkConfidenceHead` 使用。
+    """
+
+    def __init__(self, vocab_size: int, markov_rank: int = 256):
+        super().__init__()
+        self.embed = nn.Embedding(int(vocab_size), int(markov_rank))
+        self.head = nn.Linear(int(markov_rank), int(vocab_size), bias=False)
+
+    def forward(self, token_ids: torch.Tensor):
+        embedding = self.embed(token_ids)
+        return self.head(embedding), embedding
+
+
+class DSparkConfidenceHead(nn.Module):
+    """DSpark 置信度头：hidden 拼 markov_embedding 后输出每个草稿位置的标量分数。"""
+
+    def __init__(self, hidden_size: int, markov_rank: int = 256):
+        super().__init__()
+        self.proj = nn.Linear(int(hidden_size) + int(markov_rank), 1)
+
+    def forward(self, hidden: torch.Tensor, markov_embedding: torch.Tensor) -> torch.Tensor:
+        return self.proj(torch.cat([hidden, markov_embedding], dim=-1)).squeeze(-1)
 
 
 def speculative_verify(target_logits: torch.Tensor, draft_tokens: torch.Tensor):

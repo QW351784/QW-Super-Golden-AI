@@ -24,7 +24,7 @@ ported/
 │   ├── checkpoint.py     # 原子 checkpoint / latest / 清理
 │   ├── data.py           # 合成数据 + packed token memmap
 │   ├── losses.py         # 蒸馏 / aux-free bias / MoE 统计 / token 预算
-│   ├── speculative.py    # DFlash 风格块投机解码：层号选择/上下文抽取/块验证/接受率统计
+│   ├── speculative.py    # DFlash/DSpark 块投机解码：层号选择/上下文抽取/草稿 token/Markov 偏置/置信度头/块验证
 │   └── trainer.py        # 最小训练循环
 ├── ACCELERATION.md       # 加速清单：结构级 / 推理引擎级 / 量化硬件级
 ├── recipes/
@@ -33,7 +33,7 @@ ported/
 │   ├── training_10t.json
 │   ├── long_context.json
 │   ├── multimodal.json
-│   ├── speculative.json  # DFlash 模板：5 层 SWA、block 8、QW 96 层对应 target_layer_ids
+│   ├── speculative.json  # DFlash + DeepSeek 1214 DSpark 模板（block 5、noise 128799、target layers [37,38,39]）
 │   └── acceleration.json # 加速招数与 QW 实现状态
 ├── vendor/               # 九家代表性源码副本（带 SOURCE.md / LICENSE）
 └── tests/test_ported.py
@@ -62,7 +62,7 @@ python3 train_qw.py --config config_tiny.json --data tokens.bin --seq-len 512 --
 | 来源 | 搬进 QW 的东西 | 状态 |
 |---|---|---|
 | OLMo-3.1 | WSD 调度、checkpoint、日志、数据打包接口 | 已适配 |
-| DeepSeek-V4.1 | MLA/DSA/Engram 对照、aux-free 路由、MTP、FP8 配方 | 已适配/参考 |
+| DeepSeek-V4.1-Flash-1214 | MLA/CSA2/Engram 对照、Hyper-Connections、DSpark 草稿布局 + Markov 偏置 + 置信度头、aux-free 路由、FP8/FP4 配方 | 已适配/参考 |
 | Kimi-K3.1 Pro | Latent MoE、KDA+MLA 混合、**多模态处理器/MoonViT 视觉处理**、XTML 编码、长上下文配比 | 已适配/参考 + 配方 |
 | GLM-5.3 | 跨层共享索引器、安全/Agent 数据阶段 | 仅配方（仓库无 Python 代码） |
 | Qwen4-35B | Gated DeltaNet、256k 词表、中文配比 | 已适配/配方 |

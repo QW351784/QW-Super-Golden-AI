@@ -1,6 +1,6 @@
 {
-  "note": "DFlash 风格块投机解码模板。20x 是 MiMo 官方对 UltraSpeed 服务模式的声明（API/Desktop），不是本仓库 CPU 实测。",
-  "source": "MiMo-V2.6-Pro-RL/dflash/config.json (MIT)",
+  "note": "DFlash / DSpark 风格块投机解码模板。20x 是 MiMo 官方对 UltraSpeed 服务模式的声明（API/Desktop），不是本仓库 CPU 实测。",
+  "source": "MiMo-V2.6-Pro-RL/dflash/config.json (MIT) + DeepSeek-V4.1-Flash-1214/inference/config.json (MIT)",
   "mimo_pro_reference": {
     "num_hidden_layers": 5,
     "sliding_window": 1024,
@@ -20,6 +20,18 @@
     "target_layer_ids": [0, 11, 23, 35, 47],
     "mask_token_id": 151675,
     "num_anchors": 4096
+  },
+  "deepseek_v41_flash_1214_dspark_reference": {
+    "n_mtp_layers": 3,
+    "block_size": 5,
+    "noise_token_id": 128799,
+    "target_layer_ids": [37, 38, 39],
+    "markov_rank": 256,
+    "dspark_n_routed_experts": 128,
+    "dspark_n_activated_experts": 3,
+    "window_size": 128,
+    "compress_ratio": 0,
+    "note": "官方 inference/model.py 只给 forward_embed/forward_head（草稿 token、logits、confidence），接受循环需外部实现；QW 用 speculative_verify。"
   },
   "qw_10t_template": {
     "num_target_layers": 96,

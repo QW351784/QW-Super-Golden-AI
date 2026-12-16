@@ -5,7 +5,7 @@
 
 | 机制 | 来源 | 上游许可 | 本仓库落点 |
 |---|---|---|---|
-| MLA / DSA / Engram / MTP / aux-free 路由 | DeepSeek-V4.1 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py` |
+| MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py` |
 | Latent MoE / KDA 门控 | Kimi-K3 | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |

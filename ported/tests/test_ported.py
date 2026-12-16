@@ -25,6 +25,9 @@ from ported.adapters import (
     token_budget_penalty,
     AcceptanceTracker,
     BlockDraftHead,
+    DSparkConfidenceHead,
+    DSparkMarkovHead,
+    build_dspark_draft_ids,
     build_target_layer_ids,
     extract_context_feature,
     speculative_verify,
@@ -129,6 +132,21 @@ class TestSpeculative(unittest.TestCase):
         tr.update([2, 4])
         self.assertAlmostEqual(tr.mean_accepted, 3.0)
         self.assertAlmostEqual(tr.mean_tokens_per_forward, 4.0)
+
+    def test_dspark_draft_ids_and_heads(self):
+        ids = build_dspark_draft_ids(torch.tensor([7, 9]), block_size=5, noise_token_id=128799)
+        self.assertEqual(tuple(ids.shape), (2, 5))
+        self.assertEqual(ids[:, 0].tolist(), [7, 9])
+        self.assertTrue((ids[:, 1:] == 128799).all())
+
+        markov = DSparkMarkovHead(vocab_size=64, markov_rank=8)
+        bias, emb = markov(torch.tensor([[7, 9], [1, 2]]))
+        self.assertEqual(tuple(bias.shape), (2, 2, 64))
+        self.assertEqual(tuple(emb.shape), (2, 2, 8))
+
+        conf = DSparkConfidenceHead(hidden_size=16, markov_rank=8)
+        score = conf(torch.randn(2, 2, 16), emb)
+        self.assertEqual(tuple(score.shape), (2, 2))
 
 
 if __name__ == "__main__":
