@@ -26,13 +26,15 @@ ported/
 │   ├── losses.py         # 蒸馏 / aux-free bias / MoE 统计 / token 预算
 │   ├── speculative.py    # DFlash 风格块投机解码：层号选择/上下文抽取/块验证/接受率统计
 │   └── trainer.py        # 最小训练循环
+├── ACCELERATION.md       # 加速清单：结构级 / 推理引擎级 / 量化硬件级
 ├── recipes/
 │   ├── transfer_manifest.json
 │   ├── data_mix.json
 │   ├── training_10t.json
 │   ├── long_context.json
 │   ├── multimodal.json
-│   └── speculative.json  # DFlash 模板：5 层 SWA、block 8、QW 96 层对应 target_layer_ids
+│   ├── speculative.json  # DFlash 模板：5 层 SWA、block 8、QW 96 层对应 target_layer_ids
+│   └── acceleration.json # 加速招数与 QW 实现状态
 ├── vendor/               # 九家代表性源码副本（带 SOURCE.md / LICENSE）
 └── tests/test_ported.py
 ```

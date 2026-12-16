@@ -1,0 +1,25 @@
+{
+  "updated": "2026-12-16",
+  "items": [
+    {"name": "linear_attention_hybrid", "layer": "architecture", "source": ["Kimi-K3.1-Pro", "Qwen4-35B-A3B", "Nemotron-3.5"], "qw_status": "implemented"},
+    {"name": "sliding_window_attention", "layer": "architecture", "source": ["MiMo-V2.6", "Step-5"], "qw_status": "config_only"},
+    {"name": "sparse_indexer_attention", "layer": "architecture", "source": ["DeepSeek-V4.1", "GLM-5.3"], "qw_status": "implemented"},
+    {"name": "mla_low_rank_kv", "layer": "architecture", "source": ["DeepSeek-V4.1", "Kimi-K3.1-Pro"], "qw_status": "implemented"},
+    {"name": "moe_sparse_activation", "layer": "architecture", "source": ["all"], "qw_status": "implemented"},
+    {"name": "mtp", "layer": "architecture", "source": ["DeepSeek-V4.1", "Qwen4-35B-A3B"], "qw_status": "partially_implemented"},
+    {"name": "dflash_block_speculative", "layer": "architecture", "source": ["MiMo-V2.6"], "qw_status": "adapter_added"},
+    {"name": "modality_token_compression", "layer": "architecture", "source": ["MiMo-V2.6"], "qw_status": "vision_only"},
+    {"name": "engram_ngram_memory", "layer": "architecture", "source": ["DeepSeek-V4.1"], "qw_status": "implemented"},
+    {"name": "fp8_fp4_quantization", "layer": "quantization", "source": ["DeepSeek-V4.1", "MiMo-V2.6"], "qw_status": "not_implemented"},
+    {"name": "mhc_hyper_connections", "layer": "architecture", "source": ["GLM-5.3-Flash"], "qw_status": "not_implemented"},
+    {"name": "head_wise_gate", "layer": "architecture", "source": ["Step-5"], "qw_status": "config_only"},
+    {"name": "prefix_cache", "layer": "serving", "source": ["API providers"], "qw_status": "not_implemented"},
+    {"name": "continuous_batching_paged_attention", "layer": "serving", "source": ["vLLM", "SGLang"], "qw_status": "external"},
+    {"name": "prefill_decode_disaggregation", "layer": "serving", "source": ["NVIDIA Dynamo", "DeepEP"], "qw_status": "external"},
+    {"name": "eagle_speculative", "layer": "serving", "source": ["SGLang", "vLLM"], "qw_status": "external"},
+    {"name": "tokenspeed", "layer": "serving", "source": ["Kimi-K3.1-Pro", "GLM-5.3-Flash"], "qw_status": "external"},
+    {"name": "kv_cache_quantization", "layer": "serving", "source": ["NVFP4", "FP8"], "qw_status": "not_implemented"},
+    {"name": "batch_api", "layer": "serving", "source": ["MiMo", "others"], "qw_status": "external"},
+    {"name": "nvfp4_blackwell", "layer": "hardware", "source": ["NVIDIA"], "qw_status": "external"}
+  ]
+}
