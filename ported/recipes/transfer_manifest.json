@@ -6,6 +6,7 @@
     {
       "source": "OLMo-3.1-32B",
       "license": "Apache-2.0",
+      "strongest_now": "全流程可复现（1214 未公开训练数据与流程，抢不走）",
       "port": [
         "WSD 调度",
         "checkpoint 管理",
@@ -20,26 +21,34 @@
       "adapter": "ported/adapters/trainer.py"
     },
     {
-      "source": "DeepSeek-V4.1",
+      "source": "DeepSeek-V4.1-Flash-1214",
       "license": "MIT",
+      "strongest_now": "同智能成本最低 + 编码与 Agent 执行 + 端到端效率/每任务成本 + 长上下文 KV 显存 + 中文综合（2026-12-16 复筛：后 4 项从 Kimi / Step-5 / Nemotron / Qwen4 接管）",
       "port": [
         "MLA 低秩 KV",
-        "DSA 稀疏索引",
+        "CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）",
         "Engram",
         "aux-free 路由",
         "MTP 损失",
-        "FP8/FP4 配方"
+        "Hyper-Connections",
+        "DSpark 块投机（block 5 / Markov 偏置 / 置信度头）",
+        "FP8/FP4 配方 + FP4 KV cache（890 B/token）",
+        "并行工具调用与 CUA Agent 轨迹数据"
       ],
       "status": "adapted",
       "files": [
-        "ported/vendor/DeepSeek-V4.1/model.py",
-        "ported/vendor/DeepSeek-V4.1/engram.py"
+        "ported/vendor/DeepSeek-V4.1/inference/model.py",
+        "ported/vendor/DeepSeek-V4.1/inference/engram.py",
+        "ported/vendor/DeepSeek-V4.1/inference/generate.py",
+        "ported/vendor/DeepSeek-V4.1/inference/vision.py",
+        "ported/vendor/DeepSeek-V4.1/encoding/encoding.py"
       ],
-      "adapter": "ported/adapters/losses.py"
+      "adapter": "ported/adapters/losses.py, ported/adapters/speculative.py"
     },
     {
       "source": "Kimi-K3.1 Pro",
       "license": "Kimi 自定义许可",
+      "strongest_now": "综合智能指数（AA 47 vs 1214 的 41；BenchLeader 71.3 vs 66.4）；编码与 Agent 执行已让位 1214",
       "port": [
         "Latent MoE 参数",
         "KDA 线性注意力 + MLA 混合层",
@@ -63,6 +72,7 @@
     {
       "source": "GLM-5.3",
       "license": "GLM 自定义许可",
+      "strongest_now": "网络安全第一（ExploitBench 12% vs 1214 的 0.2%，1214 抢不走）",
       "port": [
         "跨层共享索引器",
         "安全/Agent 数据阶段"
@@ -76,6 +86,7 @@
     {
       "source": "Qwen4-35B-A3B",
       "license": "Apache-2.0",
+      "strongest_now": "单卡可跑（4bit 约 21–25GB）+ 1M 上下文；中文综合已让位 1214",
       "port": [
         "Gated DeltaNet 3:1 混合",
         "256k 词表",
@@ -91,6 +102,7 @@
     {
       "source": "MiMo-V2.6",
       "license": "MIT",
+      "strongest_now": "全模态第一（视觉/音频/视频；1214 只有文本+图像，没有音频与视频）",
       "port": [
         "ViT 视觉编码（28 层 24 SWA + 4 GA）",
         "AudioTokenizer + audio patch encoder",
@@ -115,6 +127,7 @@
     {
       "source": "Step-5",
       "license": "StepFun Model License 1.0",
+      "strongest_now": "同智能最省输出 token（比 1017 少 2.6 倍）；端到端效率/每任务成本已让位 1214。注意正式版目前只有 API，权重未开放，QW 参考的是 Step-5-Preview",
       "port": [
         "head-wise gate",
         "滑窗 128",
@@ -130,9 +143,10 @@
     {
       "source": "Nemotron-3.5 Super-VL",
       "license": "以上游 NVIDIA 许可为准",
+      "strongest_now": "Mamba-2 混合层 + 12B 激活单机吞吐（8×H100 约 227GB 可跑）；长上下文 KV 显存已让位 1214（890 B/token）",
       "port": [
         "Mamba-2 混合层",
-        "长序列显存/吞吐"
+        "12B 激活的单机吞吐与 NVFP4 配方"
       ],
       "status": "adapted",
       "files": [
@@ -143,6 +157,7 @@
     {
       "source": "Gemma-4-31B",
       "license": "Gemma Terms of Use",
+      "strongest_now": "单卡通用智能（1214 自部署约需 614GB 显存，抢不走）",
       "port": [
         "数据清洗",
         "小模型蒸馏配方"

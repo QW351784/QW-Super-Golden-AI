@@ -36,19 +36,21 @@ python3 count_params.py config.json
 每 token 激活（纯文本）：120.01B
 ```
 
-## 2. 九家怎么合并
+## 2. 九家怎么合并（2026-12-16 按 1214 复筛后的归属）
 
-| 来源 | 最强项 | 在 QW 里的落点 |
+DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属于别家的维度上已经反超，这 4 项在 QW 里改由 1214 供给；另有 4 家的最强项它抢不走。逐项证据见 [`ported/RESCREEN_1214.md`](ported/RESCREEN_1214.md)。
+
+| 来源 | 最强项（复筛后） | 在 QW 里的落点 |
 |---|---|---|
-| **DeepSeek-V4.1-Flash-1214** | 同智能成本最低 | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache、Engram n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机（block 5 / Markov 偏置 / 置信度头）、FP8+FP4 配方 |
-| **Kimi-K3.1 Pro** | 开源智能上限 | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
-| **GLM-5.3** | 网络安全第一 | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
-| **Qwen4-35B** | 中文 + 单卡 + 1M | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
-| **MiMo-V2.6** | 全模态第一 | ViT + 音频编码器 + 独立模态 token 路由 |
-| **Step-5** | 同智能最省 token | head-wise attention gate、滑窗 128、fp32 残差、稀疏 indexer 预算控制 |
-| **Nemotron-3.5** | 长序列显存/吞吐 | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
-| **Gemma-4-31B** | 单卡通用智能 | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
-| **OLMo-3.1** | 全流程可复现 | 全开源数据、每 10B token 存 checkpoint、训练日志与评测全公开 |
+| **DeepSeek-V4.1-Flash-1214** | 同智能成本最低 + **编码与 Agent 执行** + **端到端效率/每任务成本** + **长上下文 KV 显存** + **中文综合** | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache（890 B/token）、Engram n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机（block 5 / Markov 偏置 / 置信度头）、并行工具调用与 CUA Agent 轨迹、FP8+FP4 配方 |
+| **Kimi-K3.1 Pro** | 开源智能上限（综合智能指数；编码/Agent 执行已被 1214 接管） | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
+| **GLM-5.3** | 网络安全第一（1214 抢不走：ExploitBench 12% vs 0.2%） | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
+| **Qwen4-35B** | 单卡可跑 + 1M（中文综合已被 1214 接管） | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
+| **MiMo-V2.6** | 全模态第一（视觉/音频/视频，1214 无音频无视频） | ViT + 音频编码器 + 独立模态 token 路由 |
+| **Step-5** | 同智能最省输出 token（端到端效率/每任务成本已被 1214 接管） | head-wise attention gate、滑窗 128、fp32 残差、稀疏 indexer 预算控制 |
+| **Nemotron-3.5** | Mamba-2 混合层 + 单机吞吐（长上下文 KV 显存已被 1214 接管） | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
+| **Gemma-4-31B** | 单卡通用智能（1214 自部署需约 614GB 显存，抢不走） | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
+| **OLMo-3.1** | 全流程可复现（1214 未公开训练数据与流程） | 全开源数据、每 10B token 存 checkpoint、训练日志与评测全公开 |
 
 结构比例：**96 层 = 48 × Gated DeltaNet + 24 × Mamba-2 + 24 × MLA**；前 2 层 dense MLP，后 94 层 MoE（1044 专家，top-7，1 共享专家，latent 4096）。
 
@@ -108,6 +110,7 @@ python3 train_tiny.py
 - `ported/vendor/`：DeepSeek（已升级到 2026-12-14 的 **V4.1-Flash-1214**，含 `inference/`、`encoding/`、`vision.py`）、Kimi（K3.1 Pro 多模态处理器 + K3 modeling）、GLM、Qwen、MiMo（Pro/Flash + `dflash/` 投机解码 + `audio_tokenizer/`）、Step、Nemotron、Gemma、OLMo 的源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
 - `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码 + DSpark 草稿布局/Markov 偏置/置信度头（`speculative.py`）。
 - `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板；`speculative.json` 记了 MiMo DFlash 与 DeepSeek 1214 DSpark 原值，`acceleration.json` 记了 25 条加速招数与 QW 状态。
+- `ported/RESCREEN_1214.md`：1214 升级后从 Kimi / Step-5 / Nemotron / Qwen4 手里接管了哪 4 个维度、哪 4 家抢不走、证据与口径问题。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 
 ```bash

@@ -5,7 +5,7 @@
 
 | 机制 | 来源 | 上游许可 | 本仓库落点 |
 |---|---|---|---|
-| MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py` |
+| MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 / FP4 KV（890 B/token） / 并行工具调用与 CUA Agent 轨迹 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py`、`ported/recipes/data_mix.json` |
 | Latent MoE / KDA 门控 | Kimi-K3 | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |
@@ -14,6 +14,19 @@
 | Mamba-2 混合层 | Nemotron-3.5 | OpenMDW 1.1 | `modeling_fusion.py` |
 | 数据清洗与蒸馏配方 | Gemma-4 | Gemma Terms of Use | `ported/recipes/`、`ported/adapters/losses.py` |
 | 全流程可复现规范 | OLMo-3.1 | Apache-2.0 | `ported/adapters/trainer.py`、`ported/recipes/` |
+
+## 2026-12-16 复筛：1214 接管了哪些“最强项”
+
+DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的维度上已经反超，QW 的融合表按此改写（证据与来源见 `ported/RESCREEN_1214.md`）：
+
+| 维度 | 原归属 | 现在由谁供给 |
+|---|---|---|
+| 编码与 Agent 执行 | Kimi-K3.1 Pro | **DeepSeek-1214**（SWE-sweep 13.1 vs 2.9、OSWorld 83.3 vs 79.6、WebDev 1701 vs 1682、TB-Science 46.5 vs 38.1、ResearchMath 65.7 vs 53.9） |
+| 端到端效率 / 每任务成本 | Step-5 | **DeepSeek-1214**（Agent 任务 47→22 分钟、DualEntry 14.6 秒/任务、LiveBench 每成功任务 $0.15） |
+| 长上下文 KV 显存 | Nemotron-3.5 | **DeepSeek-1214**（890 B/token，SWA Bounded Replay 持久 KV 降到 1/8） |
+| 中文综合质量 | Qwen4-35B | **DeepSeek-1214**（猫榜极限 76.23 分第三，整轮成本 11.74 元） |
+
+未被接管、保持原归属：GLM-5.3 网络安全、MiMo-V2.6 音频/视频全模态、Gemma-4-31B 单卡通用智能、OLMo-3.1 全流程可复现、Kimi-K3.1 Pro 综合智能指数（AA 47 vs 41）。
 
 本仓库主体代码：Apache-2.0。
 
