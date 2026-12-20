@@ -19,6 +19,9 @@ from .speculative import (
     build_target_layer_ids,
     extract_context_feature,
     speculative_verify,
+    draft_with_mtp,
+    speculative_decode_step,
+    speculative_generate,
 )
 
 __all__ = [
@@ -46,4 +49,7 @@ __all__ = [
     "build_target_layer_ids",
     "extract_context_feature",
     "speculative_verify",
+    "draft_with_mtp",
+    "speculative_decode_step",
+    "speculative_generate",
 ]

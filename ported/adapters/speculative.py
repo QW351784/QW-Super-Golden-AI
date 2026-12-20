@@ -225,3 +225,61 @@ class AcceptanceTracker:
     def mean_tokens_per_forward(self) -> float:
         """目标模型每前向平均产出 token 数 = 接受长度 + 修正/bonus 1 个。"""
         return self.mean_accepted + 1.0
+
+
+# ---------------------------------------------------------------------------
+# 接入主模型（modeling_fusion.FusionModel）：MTP 草稿 + 精确验证
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def draft_with_mtp(model, input_ids: torch.Tensor, max_draft: int | None = None):
+    """用目标模型主头 + MTP 头草稿出一段 token（只依赖目标模型隐状态，无额外 draft 权重）。
+
+    第一个草稿 token 取自主 logits 的贪心 token；随后第 i 个 MTP 模块
+    (h_{L-1}, emb(x_{L+i})) -> x_{L+i+1}，最多 1 + mtp_num_layers 个草稿。
+    返回 [B, K] 的 draft_tokens。
+    """
+    out = model(input_ids=input_ids)
+    hidden_last = out["hidden_states"][:, -1:]
+    tok = out["logits"][:, -1:].argmax(dim=-1)
+    drafts = [tok]
+    limit = 1 + len(model.mtp) if max_draft is None else max_draft
+    limit = min(limit, 1 + len(model.mtp))
+    for i in range(limit - 1):
+        logits_i = model.mtp[i](hidden_last, model.embed_tokens(tok))
+        tok = logits_i[:, -1:].argmax(dim=-1)
+        drafts.append(tok)
+    return torch.cat(drafts, dim=1)
+
+
+@torch.no_grad()
+def speculative_decode_step(model, input_ids: torch.Tensor, draft_tokens: torch.Tensor):
+    """一次投机解码验证步：目标模型并行给 K+1 个位置的 logits，贪心验证后返回接受序列。
+
+    input_ids: [B, L]；draft_tokens: [B, K]。返回 (accepted_ids, accepted_len)，语义同
+    `speculative_verify`：accepted_ids 是每个样本“接受的草稿 + 1 个修正/bonus token”。
+    贪心验证保证：无论草稿来自哪里，接受结果与目标模型逐个贪心解码完全一致。
+    """
+    if input_ids.shape[0] != 1:
+        # speculative_verify 支持 batch，但这里只做单样本的简单拼接，便于等价验证
+        raise ValueError("speculative_decode_step 目前只支持 batch_size=1")
+    L = input_ids.shape[1]
+    K = draft_tokens.shape[1]
+    full = torch.cat([input_ids, draft_tokens], dim=1)
+    logits = model(input_ids=full)["logits"]
+    target_logits = logits[:, L - 1: L + K, :]          # [B, K+1, V]
+    return speculative_verify(target_logits, draft_tokens)
+
+
+@torch.no_grad()
+def speculative_generate(model, input_ids: torch.Tensor, max_new_tokens: int = 8):
+    """单样本贪心投机生成（无 KV cache 教学版），输出与 model.generate(贪心) 完全一致。"""
+    if input_ids.shape[0] != 1:
+        raise ValueError("speculative_generate 目前只支持 batch_size=1")
+    L0 = input_ids.shape[1]
+    ids = input_ids
+    while ids.shape[1] - L0 < max_new_tokens:
+        draft = draft_with_mtp(model, ids)
+        acc, _ = speculative_decode_step(model, ids, draft)
+        ids = torch.cat([ids, torch.tensor([acc[0]], device=ids.device, dtype=ids.dtype)], dim=1)
+    return ids[:, : L0 + max_new_tokens]

@@ -1,30 +1,230 @@
 {
-  "updated": "2026-12-16",
+  "updated": "2026-12-20",
   "items": [
-    {"name": "linear_attention_hybrid", "layer": "architecture", "source": ["Kimi-K3.1-Pro", "Qwen4-35B-A3B", "Nemotron-3.5"], "qw_status": "implemented"},
-    {"name": "sliding_window_attention", "layer": "architecture", "source": ["MiMo-V2.6", "Step-5"], "qw_status": "config_only"},
-    {"name": "sparse_indexer_attention", "layer": "architecture", "source": ["DeepSeek-V4.1", "GLM-5.3"], "qw_status": "implemented"},
-    {"name": "csa2_two_level_sparse_attention", "layer": "architecture", "source": ["DeepSeek-V4.1-Flash-1214"], "qw_status": "partial", "note": "window 128 + index_topk 512 + candidate block 8/top-2048 + 跨层 KV/indexer 复用；QW 已有 DSIndexer+4 层共享，缺 candidate block"},
-    {"name": "hyper_connections", "layer": "architecture", "source": ["DeepSeek-V4.1-Flash-1214", "GLM-5.3"], "qw_status": "not_implemented", "note": "hc_mult=4, 20 轮 Sinkhorn"},
-    {"name": "asymmetric_ced", "layer": "architecture", "source": ["DeepSeek-V4.1-Flash-1214"], "qw_status": "not_implemented", "note": "prefill 激活 8B / decode 激活 16B"},
-    {"name": "mla_low_rank_kv", "layer": "architecture", "source": ["DeepSeek-V4.1", "Kimi-K3.1-Pro"], "qw_status": "implemented"},
-    {"name": "moe_sparse_activation", "layer": "architecture", "source": ["all"], "qw_status": "implemented"},
-    {"name": "mtp", "layer": "architecture", "source": ["DeepSeek-V4.1", "Qwen4-35B-A3B"], "qw_status": "partially_implemented"},
-    {"name": "dflash_block_speculative", "layer": "architecture", "source": ["MiMo-V2.6"], "qw_status": "adapter_added"},
-    {"name": "dspark_block_speculative", "layer": "architecture", "source": ["DeepSeek-V4.1-Flash-1214"], "qw_status": "adapter_added", "note": "3 层 draft, block 5, noise_token_id 128799, target layers [37,38,39], Markov rank 256 + confidence head"},
-    {"name": "modality_token_compression", "layer": "architecture", "source": ["MiMo-V2.6"], "qw_status": "vision_only"},
-    {"name": "engram_ngram_memory", "layer": "architecture", "source": ["DeepSeek-V4.1"], "qw_status": "implemented"},
-    {"name": "fp8_fp4_quantization", "layer": "quantization", "source": ["DeepSeek-V4.1", "MiMo-V2.6"], "qw_status": "not_implemented"},
-    {"name": "mhc_hyper_connections", "layer": "architecture", "source": ["GLM-5.3-Flash"], "qw_status": "not_implemented"},
-    {"name": "head_wise_gate", "layer": "architecture", "source": ["Step-5"], "qw_status": "config_only"},
-    {"name": "prefix_cache", "layer": "serving", "source": ["API providers"], "qw_status": "not_implemented"},
-    {"name": "continuous_batching_paged_attention", "layer": "serving", "source": ["vLLM", "SGLang"], "qw_status": "external"},
-    {"name": "prefill_decode_disaggregation", "layer": "serving", "source": ["NVIDIA Dynamo", "DeepEP"], "qw_status": "external"},
-    {"name": "eagle_speculative", "layer": "serving", "source": ["SGLang", "vLLM"], "qw_status": "external"},
-    {"name": "tokenspeed", "layer": "serving", "source": ["Kimi-K3.1-Pro", "GLM-5.3-Flash"], "qw_status": "external"},
-    {"name": "kv_cache_quantization", "layer": "serving", "source": ["NVFP4", "FP8"], "qw_status": "not_implemented"},
-    {"name": "batch_api", "layer": "serving", "source": ["MiMo", "others"], "qw_status": "external"},
-    {"name": "parallel_tool_calls", "layer": "agent", "source": ["DeepSeek-V4.1-Flash-1214"], "qw_status": "external", "note": "一次回复多个 tool call 减少往返；1214 端到端提速主因之一"},
-    {"name": "nvfp4_blackwell", "layer": "hardware", "source": ["NVIDIA"], "qw_status": "external"}
+    {
+      "name": "linear_attention_hybrid",
+      "layer": "architecture",
+      "source": [
+        "Kimi-K3.1-Pro",
+        "Qwen4-35B-A3B",
+        "Nemotron-3.5"
+      ],
+      "qw_status": "implemented"
+    },
+    {
+      "name": "sliding_window_attention",
+      "layer": "architecture",
+      "source": [
+        "MiMo-V2.6",
+        "Step-5"
+      ],
+      "qw_status": "implemented",
+      "note": "MLAttention 因果+滑窗 mask 已落到 modeling_fusion.py"
+    },
+    {
+      "name": "sparse_indexer_attention",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1",
+        "GLM-5.3"
+      ],
+      "qw_status": "implemented"
+    },
+    {
+      "name": "csa2_two_level_sparse_attention",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1-Flash-1214"
+      ],
+      "qw_status": "partial",
+      "note": "window 128 + index_topk 512 + candidate block 8/top-2048 + 跨层 KV/indexer 复用；QW 已有 DSIndexer+4 层共享，缺 candidate block"
+    },
+    {
+      "name": "hyper_connections",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1-Flash-1214",
+        "GLM-5.3"
+      ],
+      "qw_status": "not_implemented",
+      "note": "hc_mult=4, 20 轮 Sinkhorn"
+    },
+    {
+      "name": "asymmetric_ced",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1-Flash-1214"
+      ],
+      "qw_status": "not_implemented",
+      "note": "prefill 激活 8B / decode 激活 16B"
+    },
+    {
+      "name": "mla_low_rank_kv",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1",
+        "Kimi-K3.1-Pro"
+      ],
+      "qw_status": "implemented"
+    },
+    {
+      "name": "moe_sparse_activation",
+      "layer": "architecture",
+      "source": [
+        "all"
+      ],
+      "qw_status": "implemented",
+      "note": "MoE._dispatch_grouped 按专家排序分组，等价且减少 1044 专家逐位扫描"
+    },
+    {
+      "name": "mtp",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1",
+        "Qwen4-35B-A3B"
+      ],
+      "qw_status": "implemented",
+      "note": "draft_with_mtp / speculative_decode_step / speculative_generate 已接主模型并通过贪心等价单测；训练权重后接受率才会上升"
+    },
+    {
+      "name": "dflash_block_speculative",
+      "layer": "architecture",
+      "source": [
+        "MiMo-V2.6"
+      ],
+      "qw_status": "adapter_added",
+      "note": "块级验证逻辑沿用 speculative_verify；主模型接入见 modeling_fusion.py 的 KV cache + speculative.py"
+    },
+    {
+      "name": "dspark_block_speculative",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1-Flash-1214"
+      ],
+      "qw_status": "adapter_added",
+      "note": "DSpark 草稿布局/Markov/置信度头保留在 speculative.py；主模型验证步已接"
+    },
+    {
+      "name": "modality_token_compression",
+      "layer": "architecture",
+      "source": [
+        "MiMo-V2.6"
+      ],
+      "qw_status": "vision_only"
+    },
+    {
+      "name": "engram_ngram_memory",
+      "layer": "architecture",
+      "source": [
+        "DeepSeek-V4.1"
+      ],
+      "qw_status": "implemented"
+    },
+    {
+      "name": "fp8_fp4_quantization",
+      "layer": "quantization",
+      "source": [
+        "DeepSeek-V4.1",
+        "MiMo-V2.6"
+      ],
+      "qw_status": "validation_harness_added",
+      "note": "ported/adapters/fp8_validation.py 做 CPU E4M3 数值门禁；GPU FP8 TensorCore 仍待接 TransformerEngine/DeepGEMM"
+    },
+    {
+      "name": "mhc_hyper_connections",
+      "layer": "architecture",
+      "source": [
+        "GLM-5.3-Flash"
+      ],
+      "qw_status": "not_implemented"
+    },
+    {
+      "name": "head_wise_gate",
+      "layer": "architecture",
+      "source": [
+        "Step-5"
+      ],
+      "qw_status": "config_only"
+    },
+    {
+      "name": "prefix_cache",
+      "layer": "serving",
+      "source": [
+        "API providers"
+      ],
+      "qw_status": "model_kv_cache_implemented",
+      "note": "模型级 KVCache 增量解码已实现（MLA/DeltaNet/Mamba-2/Engram）；服务层 PagedAttention/前缀缓存未做"
+    },
+    {
+      "name": "continuous_batching_paged_attention",
+      "layer": "serving",
+      "source": [
+        "vLLM",
+        "SGLang"
+      ],
+      "qw_status": "external"
+    },
+    {
+      "name": "prefill_decode_disaggregation",
+      "layer": "serving",
+      "source": [
+        "NVIDIA Dynamo",
+        "DeepEP"
+      ],
+      "qw_status": "external"
+    },
+    {
+      "name": "eagle_speculative",
+      "layer": "serving",
+      "source": [
+        "SGLang",
+        "vLLM"
+      ],
+      "qw_status": "external"
+    },
+    {
+      "name": "tokenspeed",
+      "layer": "serving",
+      "source": [
+        "Kimi-K3.1-Pro",
+        "GLM-5.3-Flash"
+      ],
+      "qw_status": "external"
+    },
+    {
+      "name": "kv_cache_quantization",
+      "layer": "serving",
+      "source": [
+        "NVFP4",
+        "FP8"
+      ],
+      "qw_status": "not_implemented"
+    },
+    {
+      "name": "batch_api",
+      "layer": "serving",
+      "source": [
+        "MiMo",
+        "others"
+      ],
+      "qw_status": "external"
+    },
+    {
+      "name": "parallel_tool_calls",
+      "layer": "agent",
+      "source": [
+        "DeepSeek-V4.1-Flash-1214"
+      ],
+      "qw_status": "external",
+      "note": "一次回复多个 tool call 减少往返；1214 端到端提速主因之一"
+    },
+    {
+      "name": "nvfp4_blackwell",
+      "layer": "hardware",
+      "source": [
+        "NVIDIA"
+      ],
+      "qw_status": "external"
+    }
   ]
 }

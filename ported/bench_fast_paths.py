@@ -1,0 +1,167 @@
+"""同能力工程优化 CPU 微基准：分块 Mamba-2 / 分组 MoE / SDPA / KV cache。
+
+运行：python3 ported/bench_fast_paths.py
+说明：CPU 数值仅用于确认“优化方向正确且输出等价”，GPU 上的加速倍数会更大。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from modeling_fusion import (  # noqa: E402
+    DSIndexer,
+    FusionConfig,
+    FusionModel,
+    MLAttention,
+    Mamba2Block,
+    MoE,
+    RotaryEmbedding,
+)
+
+
+def bench(fn, warm=2, rep=5):
+    for _ in range(warm):
+        fn()
+    t0 = time.perf_counter()
+    for _ in range(rep):
+        fn()
+    return (time.perf_counter() - t0) / rep * 1000.0
+
+
+def main():
+    torch.manual_seed(0)
+    cfg_tiny = str(ROOT / "config_tiny.json")
+    res = {}
+
+    # 1) Mamba-2: 分块 scan vs 逐 token 循环 (B=2, T=512, hidden=256)
+    cfg = FusionConfig.from_json(cfg_tiny)
+    cfg.hidden_size = 256
+    cfg.mamba_heads = 8
+    cfg.mamba_expand = 2
+    cfg.mamba_conv_kernel = 4
+    blk = Mamba2Block(cfg).eval()
+    x = torch.randn(2, 512, 256)
+
+    def mamba_chunk():
+        with torch.no_grad():
+            blk(x)
+
+    def mamba_loop():
+        with torch.no_grad():
+            b, t, _ = x.shape
+            proj = blk.in_proj(x)
+            xs, z, Bc, Cc, dt = torch.split(
+                proj, [blk.d_inner, blk.d_inner, blk.h, blk.h, blk.h], dim=-1
+            )
+            xc = F.silu(blk.conv(xs.transpose(1, 2))[:, :, :t]).transpose(1, 2)
+            xc = xc.view(b, t, blk.h, blk.p)
+            dt = F.softplus(dt + blk.dt_bias)
+            A = -torch.exp(blk.A_log)
+            yl, _ = blk._scan_loop(xc, dt, A, Cc, torch.zeros(b, blk.h, blk.p))
+            blk.out_proj(blk.norm(yl.reshape(b, t, blk.d_inner)) * F.silu(z))
+
+    a, b = bench(mamba_chunk), bench(mamba_loop)
+    res["mamba2_chunk_vs_loop_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    # 2) MoE 分组调度 vs 逐专家扫描 (256 专家 top-8, T=128)
+    cfg2 = FusionConfig.from_json(cfg_tiny)
+    cfg2.n_routed_experts = 256
+    cfg2.num_experts_per_tok = 8
+    moe = MoE(cfg2).eval()
+    xm = torch.randn(1, 128, cfg2.hidden_size)
+
+    def moe_new():
+        with torch.no_grad():
+            moe(xm)
+
+    def moe_old():
+        with torch.no_grad():
+            b, t, d = xm.shape
+            logits = torch.sigmoid(moe.router(xm)) + moe.router_bias
+            w, idx = logits.topk(moe.k, dim=-1)
+            w = w / w.sum(-1, keepdim=True)
+            z = moe.down(xm).reshape(-1, moe.down.out_features)
+            out = torch.zeros_like(z)
+            for e in range(moe.n):
+                pos = idx == e
+                if not pos.any():
+                    continue
+                tok = pos.any(-1).reshape(-1)
+                wt = (w * pos).sum(-1).reshape(-1)[tok]
+                out[tok] += moe.experts[e](z[tok]) * wt.unsqueeze(-1)
+            moe.up(out).reshape(b, t, d) + moe.shared(xm)
+
+    a, b = bench(moe_new), bench(moe_old)
+    res["moe_grouped_vs_scan_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    # 3) MLA: SDPA vs 手写 einsum 注意力 (hidden=256, T=256)
+    cfg3 = FusionConfig.from_json(cfg_tiny)
+    cfg3.hidden_size = 256
+    cfg3.num_attention_heads = 8
+    cfg3.head_dim = 32
+    cfg3.q_lora_rank = 64
+    cfg3.kv_lora_rank = 64
+    cfg3.qk_rope_head_dim = 16
+    cfg3.v_head_dim = 32
+    cfg3.sliding_window = 128
+    cfg3.index_topk = 64
+    cfg3.index_n_heads = 2
+    cfg3.index_head_dim = 16
+    attn = MLAttention(cfg3, 3, DSIndexer(cfg3)).eval()
+    xa = torch.randn(2, 256, 256)
+    rot = RotaryEmbedding(cfg3.qk_rope_head_dim, 1024, 10000.0, 1.0)
+    cos, sin = rot(torch.arange(256).unsqueeze(0).expand(2, -1))
+
+    def a_sdpa():
+        with torch.no_grad():
+            attn.use_sdpa = True
+            attn(xa, cos, sin)
+
+    def a_manual():
+        with torch.no_grad():
+            attn.use_sdpa = False
+            attn(xa, cos, sin)
+            attn.use_sdpa = True
+
+    a, b = bench(a_sdpa), bench(a_manual)
+    res["mla_sdpa_vs_manual_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    # 4) 解码 16 token：KV cache vs 每步全量重算 (prompt=128)
+    model = FusionModel(FusionConfig.from_json(cfg_tiny)).eval()
+    prompt = torch.randint(0, model.cfg.vocab_size, (1, 128))
+
+    def dec_cache():
+        with torch.no_grad():
+            out = model(input_ids=prompt, use_cache=True)
+            cache = out["past_key_values"]
+            tok = out["logits"][:, -1:].argmax(-1)
+            for _ in range(16):
+                out = model(input_ids=tok, past_key_values=cache, use_cache=True)
+                tok = out["logits"][:, -1:].argmax(-1)
+
+    def dec_full():
+        with torch.no_grad():
+            ids = prompt
+            for _ in range(16):
+                out = model(input_ids=ids)
+                nxt = out["logits"][:, -1:].argmax(-1)
+                ids = torch.cat([ids, nxt], dim=1)
+
+    a, b = bench(dec_cache, 1, 3), bench(dec_full, 1, 3)
+    res["decode16_cache_vs_full_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

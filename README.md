@@ -116,16 +116,32 @@ python3 train_tiny.py
 
 ```bash
 python3 ported/tests/test_ported.py
+python3 ported/tests/test_fast_paths.py      # 优化路径等价性单测（7 项）
+python3 ported/bench_fast_paths.py           # CPU 微基准（可复现）
+python3 ported/adapters/fp8_validation.py --config config_tiny.json
 python3 train_qw.py --config config_tiny.json --steps 20
 ```
+
+### 同能力工程优化（2026-12-20，不降 878B / top-87 / 96 层 / 1.05M）
+
+体积与参数量不变，只改执行方式；以下改动全部有 CPU 单测覆盖：
+
+- **Mamba-2 分块 scan**：`chunked_mamba2_scan` 把 T 次 Python 循环改为 T/64 次分块向量化，数值等价；异常时自动回退逐 token 参考实现。
+- **DeltaNet**：CUDA 且装有 FLA 时走 `chunk_gated_delta_rule` 核，CPU/无 FLA 时走原参考循环。
+- **MoE**：`MoE._dispatch_grouped` 按专家 ID 排序后分组计算，只遍历本 batch 命中的专家（不再对 1044 个专家逐位比较），数学等价；接口留给 DeepGEMM/Triton grouped GEMM。
+- **MLA 注意力**：`MLAttention` 默认改走 `scaled_dot_product_attention`（sink 并入额外 key 的 bias），可与手写 einsum 路径切换对照。
+- **KV cache 增量解码**：`KVCache` 存 MLA 的 k/v + 索引器 idx_k、DeltaNet/Mamba-2 的循环状态与卷积尾窗、Engram 最近 n-gram token；`FusionModel(..., use_cache=True, past_key_values=cache)` 可用；同时把 Engram 的 `roll(-i)` 改为因果前 n-gram（不再看到未来 token），并补齐稀疏索引器的因果 top-k。
+- **投机解码**：`ported/adapters/speculative.py` 新增 `draft_with_mtp` / `speculative_decode_step` / `speculative_generate`，用 2 层 MTP 草稿 + `speculative_verify` 精确验证，贪心结果与目标模型逐个解码一致。
+- **FP8 数值验证**：`ported/adapters/fp8_validation.py` 在 CPU 上用 E4M3 逐行量化模拟权重/激活，输出 cosine / top-1 一致性门禁（tiny 随机模型：cosine 0.99976，top-1 1.0）。
+- CPU 微基准（`bench_fast_paths.py`，仅证明方向正确，GPU 上核级加速更大）：Mamba 分块 1.17×、MoE 分组 1.33×、MLA SDPA 3.01×、KV cache 解码 16 token 5.32×。
 
 默认拒绝构造 >2B 参数的配置，避免普通电脑 OOM；33B/10T 要加 `--force`，且实际需要多卡集群。详细说明见 `ported/README.md`。
 
 ## 8. 已知限制
 
-- `modeling_fusion.py` 为了可读性，DeltaNet 与 Mamba-2 用 Python 逐 token 循环；真训必须换 FLA / mamba-ssm 的 CUDA 核。
-- 未实现 KV cache / 增量解码；`use_cache` 目前是占位。
-- FP8/FP4 只在配置与文档里，代码默认 bf16/fp32；量化需接 TransformerEngine。
+- DeltaNet 在无 FLA/CUDA 的机器上仍是 Python 逐 token 参考循环（数学正确，但 CPU 上不快）；Mamba-2 已走分块 scan，CPU 也可用。
+- KV cache 增量解码目前只支持纯文本输入（多模态输入仍走全序列前向）；索引器缓存按层存 `idx_k`，尚未做 KV 量化 / 分层 offload。
+- FP8 目前只有 CPU 数值校验工具（`fp8_validation.py`），GPU 上真正的 FP8 TensorCore 训练/推理 kernel 需接 TransformerEngine / DeepGEMM，且尚未在 878B 配置验证。
 - 没有预训练权重，不能直接对话；它是一份“可训练的架构”。
 - `modeling_fusion.py` 与 `ported/adapters/` 为原创实现；`ported/vendor/` 是九家参考源码副本，保留原许可，不被主体 import。许可证为 Apache-2.0；Kimi、GLM 等为自定义许可，若要用其权重蒸馏，需先确认许可条款。
 
