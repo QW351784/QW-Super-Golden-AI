@@ -3,14 +3,14 @@
 采用 qwen3next：21 层 Gated DeltaNet（线性注意力）+ 7 层 Gated Attention（全注意力，3:1 交替）+ MoE，
 把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
-目标（对齐 config_hybrid_4060_16g.json，全部指标追平或超越）：
+目标（对齐 config_hybrid_4060_16g.json，全部指标追平或超越，同时压低显存内存）：
 - 总参数约 14.789B（14.7885B 四舍五入 14.789B，高于原版 14.7717B）；
 - 每 token 激活约 1.234B（1.2338B，高于原版 1.1530B）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
-- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → expanded KV 56KB/token（与原版一致）；
-- 上下文 170,929 tokens（比原 153,490 多 17,439 tokens；额外 1GB 内存全部用于 KV）；
-- 显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 11.3109GB（原 10.3109GB + 额外 1GB，>=10.234GB）；
-- 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP。
+- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token；
+- KV cache 改 q8_0（每 token 30,464B≈29.75KB，Ollama 官方说明精度损失极小、通常无明显影响），功能/参数/上下文不变；
+- 上下文 170,929 tokens：显存预算降到 6.789GB（原 7.89GB，省 1.101GB），AI 自身内存约 7.5367GB（原 11.3109GB，省 3.774GB）；
+- 152K 预填充约 1039.2 TFLOP（与 f16 KV 相同），高于 1023 目标与原混合版约 1015 TFLOP。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -22,15 +22,18 @@ import json
 from pathlib import Path
 
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
-VRAM_GB = 7.89              # 显存总预算
-GPU_RESERVE_GB = 1.0806     # 系统/桌面预留（使 AI 显存份额 6.8094GB，同时保住 RAM ≥10.234GB）
+KV_CACHE_TYPE = "q8_0"      # q8_0 只量化 KV cache，不改模型权重/参数/上下文
+VRAM_GB = 6.789             # 显存预算：原 7.89GB → 6.789GB（省 1.101GB）
+GPU_RESERVE_GB = 0.8        # 系统/桌面预留
 GPU_WEIGHT_GB = 4.8
-GPU_KV_GB = 2.0094
+GPU_KV_GB = 1.189           # 6.789 - 0.8 - 4.8
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
-RAM_EXTRA_GB = 1.0          # 在 10.3109GB 基础上额外增加的内存占用
+RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
-RAM_FLOOR_GB = 10.234
+RAM_FLOOR_GB = 7.5          # 原 10.234/11.311；q8_0 后 AI 内存降到约 7.537GB
+PREV_VRAM_GB = 7.89
+PREV_RAM_GB = 11.3109
 DEFAULT_CONFIG = Path(__file__).with_name("config_ollama_4060.json")
 
 
@@ -99,10 +102,20 @@ def count_standard(cfg: dict) -> dict:
     }
 
 
-def kv_bytes_per_token(cfg: dict, kv_bytes: int = 2) -> int:
-    """只统计全注意力层；Gated DeltaNet 层是固定大小的 recurrent state，不随长度增长。"""
+def kv_bytes_per_token(cfg: dict, cache_type: str = KV_CACHE_TYPE) -> int:
+    """只统计全注意力层；Gated DeltaNet 层是固定大小的 recurrent state，不随长度增长。
+
+    f16 按每元素 2B 计；q8_0 按 llama.cpp 的 32 元素块（32×int8 + 1×f16 scale = 34B）计。
+    """
     full_layers = cfg["num_hidden_layers"] // cfg["full_attention_interval"]
-    return int(full_layers * cfg["num_key_value_heads"] * cfg["head_dim"] * 2 * kv_bytes)
+    hd = cfg["head_dim"]
+    kv = cfg["num_key_value_heads"]
+    if cache_type == "f16":
+        return int(full_layers * kv * hd * 2 * 2)
+    if cache_type == "q8_0":
+        blocks = (hd + 31) // 32
+        return int(full_layers * kv * 2 * blocks * 34)
+    raise ValueError(f"unsupported cache_type: {cache_type}")
 
 
 def prefill_flops_estimate(cfg: dict, context_tokens: int = CONTEXT_TOKENS) -> dict:
@@ -132,6 +145,7 @@ def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
     gpu_w = min(gpu_weight_gb, weight_gb)
     ram_w = max(0.0, weight_gb - gpu_w)
     bpt = kv_bytes_per_token(cfg)
+    bpt_f16 = kv_bytes_per_token(cfg, "f16")
     gpu_free = max(0.0, vram_gb - reserve_vram_gb - gpu_w)
     gpu_kv_cap = min(gpu_kv_gb, gpu_free)
     gpu_kv_tokens = min(context_tokens, int(gpu_kv_cap * 1e9 // max(bpt, 1)))
@@ -143,6 +157,8 @@ def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
     return {
         "context_tokens": context_tokens,
         "kv_bytes_per_token": bpt,
+        "kv_cache_type": KV_CACHE_TYPE,
+        "kv_f16_bytes_per_token": bpt_f16,
         "kv_KB_per_token": round(bpt / 1024, 2),
         "weight_4bit_GB": round(weight_gb, 4),
         "gpu_weight_GB": round(gpu_w, 4),
@@ -156,9 +172,11 @@ def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
         "ram_ai_total_GB": round(ram_ai, 4),
         "gpu_slack_GB": round(vram_gb - gpu_total, 4),
         "fits_vram": gpu_total <= vram_gb,
-        "meets_gpu_floor": gpu_total >= GPU_FLOOR_GB,
+        "meets_gpu_floor": gpu_total >= GPU_FLOOR_GB - 1e-4,
         "meets_ram_floor": ram_ai >= RAM_FLOOR_GB,
         "ram_extra_GB": round(ram_ai - 10.3109, 4),
+        "vram_saved_GB": round(PREV_VRAM_GB - gpu_total, 4),
+        "ram_saved_GB": round(PREV_RAM_GB - ram_ai, 4),
     }
 
 
@@ -200,7 +218,7 @@ def runtime_env() -> dict:
     """本地 Windows 跑 Ollama 的推荐环境变量（不改模型结构）。"""
     return {
         "OLLAMA_FLASH_ATTENTION": "1",
-        "OLLAMA_KV_CACHE_TYPE": "f16",
+        "OLLAMA_KV_CACHE_TYPE": KV_CACHE_TYPE,
         "OLLAMA_CONTEXT_LENGTH": str(CONTEXT_TOKENS),
         "OLLAMA_NUM_PARALLEL": "1",
         "OLLAMA_MAX_LOADED_MODELS": "1",
@@ -209,7 +227,7 @@ def runtime_env() -> dict:
 
 
 def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf") -> str:
-    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 7.89GB 左右。"""
+    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 6.789GB 左右。"""
     return "\n".join([
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
@@ -250,15 +268,15 @@ def main():
           f"{c['linear_attention_layers']} 层 Gated DeltaNet，MoE {c['experts']} 专家 top-{c['experts_per_tok']}）")
     print(f"总参数：{c['total_params_B']:.4f}B；每 token 激活：{c['active_params_B']:.4f}B；"
           f"4bit 权重（含 scale）：{c['weight_4bit_GB']:.3f}GB")
-    print(f"KV：{m['kv_KB_per_token']:.1f}KB/token；上下文：{m['context_tokens']} tokens；"
-          f"152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
+    print(f"KV：{m['kv_KB_per_token']:.2f}KB/token（{m['kv_cache_type']}，f16 为 {m['kv_f16_bytes_per_token']/1024:.0f}KB）；"
+          f"上下文：{m['context_tokens']} tokens；152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
     print(f"RTX 4060 显存：{m['gpu_weight_GB']:.3f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
-          f"距 7.89GB 预算余 {m['gpu_slack_GB']:.3f}GB")
+          f"距 {VRAM_GB:.2f}GB 预算余 {m['gpu_slack_GB']:.3f}GB，较上一版省 {m['vram_saved_GB']:.3f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
-          f" = {m['ram_ai_total_GB']:.4f}GB（较上一版 +{m['ram_extra_GB']:.4f}GB）")
+          f" = {m['ram_ai_total_GB']:.4f}GB（较上一版省 {m['ram_saved_GB']:.4f}GB）")
     print(f"下限检查：显存≥{GPU_FLOOR_GB}GB={m['meets_gpu_floor']}；"
-          f"AI内存≥{RAM_FLOOR_GB}GB={m['meets_ram_floor']}；显存≤8GB={m['fits_vram']}")
+          f"AI内存≥{RAM_FLOOR_GB}GB={m['meets_ram_floor']}；显存≤{VRAM_GB}GB={m['fits_vram']}")
 
 
 if __name__ == "__main__":

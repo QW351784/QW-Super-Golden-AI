@@ -35,21 +35,24 @@ class TestOllamaPort(unittest.TestCase):
         b = compute_hybrid_budget(self.fusion, vram_gb=8.0, ram_gb=16.0,
                                   reserve_vram_gb=0.8, reserve_ram_gb=0.0,
                                   gpu_weight_gb=4.8)
-        self.assertEqual(ollama_port.kv_bytes_per_token(self.cfg), b["kv_expanded_bytes_per_token"])
-        self.assertEqual(ollama_port.kv_bytes_per_token(self.cfg), 57344)
+        # f16 原始 KV 56KB/token 保持不变；实际运行改用 q8_0，约 29.75KB/token
+        self.assertEqual(ollama_port.kv_bytes_per_token(self.cfg, "f16"), b["kv_expanded_bytes_per_token"])
+        self.assertEqual(ollama_port.kv_bytes_per_token(self.cfg, "f16"), 57344)
+        self.assertEqual(ollama_port.kv_bytes_per_token(self.cfg, "q8_0"), 30464)
 
     def test_memory_plan_keeps_previous_budget(self):
         m = ollama_port.memory_plan(self.cfg)
         self.assertEqual(m["context_tokens"], 170929)
-        self.assertAlmostEqual(m["gpu_total_GB"], 7.89, places=2)
-        self.assertGreaterEqual(m["ram_ai_total_GB"], 10.234)
-        self.assertAlmostEqual(m["ram_ai_total_GB"], 11.311, places=3)
-        self.assertAlmostEqual(m["ram_extra_GB"], 1.0, places=3)
+        self.assertEqual(m["kv_cache_type"], "q8_0")
+        self.assertAlmostEqual(m["gpu_total_GB"], 6.789, places=2)
+        self.assertAlmostEqual(m["ram_ai_total_GB"], 7.537, places=3)
+        self.assertAlmostEqual(m["vram_saved_GB"], 1.101, places=3)
+        self.assertAlmostEqual(m["ram_saved_GB"], 3.774, places=3)
         self.assertTrue(m["fits_vram"])
         self.assertTrue(m["meets_gpu_floor"])
         self.assertTrue(m["meets_ram_floor"])
-        self.assertEqual(m["gpu_kv_tokens"], 35041)
-        self.assertEqual(m["ram_kv_tokens"], 135888)
+        self.assertEqual(m["gpu_kv_tokens"], 39029)
+        self.assertEqual(m["ram_kv_tokens"], 131900)
 
     def test_long_context_prefill_closes_gap(self):
         new = ollama_port.prefill_flops_estimate(self.cfg, 152152)
