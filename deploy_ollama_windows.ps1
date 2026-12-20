@@ -55,4 +55,4 @@ PARAMETER temperature 0.6
 
 ollama create $ModelName -f $modelfile
 Write-Host "创建完成。先看占用：ollama ps；再运行：ollama run $ModelName"
-Write-Host "目标显存预算 7.6094GB；高于 7.6094GB 就调小 num_gpu。"
+Write-Host "目标显存预算 7.89GB；高于 7.89GB 就调小 num_gpu。"
