@@ -47,7 +47,7 @@ if (Test-Path -LiteralPath ".\ollama_port.py") {
 FROM ./$Gguf
 PARAMETER num_ctx 170929
 PARAMETER num_gpu 16
-PARAMETER num_batch 256
+PARAMETER num_batch 128
 PARAMETER num_predict 4096
 PARAMETER temperature 0.6
 "@ | Set-Content -Encoding UTF8 $modelfile
