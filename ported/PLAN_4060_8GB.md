@@ -54,23 +54,52 @@ python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --
 - 32K expanded KV 约 1.75GB，显存余量 + 内存余量合计约 8.19GB，足够放权重、KV 和激活。
 - 明确结论：**当前 33B-A3B（4bit 含 scale 约 18.6GB）在 16GB 内存 + 8GB 显存下放不稳**，所以混合版选 14.77B 作为 16GB 内存下的上限档；以后加到 32GB 内存再上 33B 混合版。
 
-## 3. 能力取舍
+## 3. 显存占用目标：不低于 6.78GB（约 6.78–7.5GB，仍 ≤8GB）
+
+按最新要求：**不是压到 6GB，而是把 RTX 4060 的显存占用提升到不低于 6.78GB**，同时不超过 8GB。核显负责桌面显示，4060 只跑推理；4060 侧预留 0.8GB 给 CUDA 上下文/激活。
+
+```bash
+# 纯显存版：建议 36K 上下文，4060 总占用约 6.98GB（32K 约 6.78GB 为下限）
+python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 0.8
+
+# 混合版：24K 上下文时 4060 总占用约 7.01GB；32K 时约 7.48GB
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --reserve 0.8 --gpu-weight 4.8 --ram 16 --reserve-ram 6.0
+```
+
+| 项目 | 纯显存版（≥6.78GB 方案） | 混合版（≥6.78GB 方案） |
+|---|---|---|
+| 4bit 权重 | 4.37GB 全在显存 | 8.31GB：显存放 **4.80GB**，内存放 **3.51GB** |
+| 4060 显存预留 | 0.8GB | 0.8GB |
+| 上下文（expanded KV） | 建议 **36K**（KV ≈1.81GB）；最低 32K（≈1.61GB，约 6.78GB） | 建议 **24K**（KV ≈1.41GB）；可选 32K（≈1.88GB） |
+| 4060 显存总占用 | 4.37 + 0.8 + 1.81 ≈ **6.98GB** | 4.80 + 0.8 + 1.41 ≈ **7.01GB**（32K 时≈7.48GB） |
+| 距 8GB 余量 | ≈1.02GB | ≈0.99GB（32K 时≈0.52GB） |
+| 内存占用/余量 | 0；16GB 内存留给系统和缓存 | 权重 3.51GB + 系统/激活预留 6.0GB = 9.51GB，余 **6.49GB** |
+| MLA 压缩 KV 上限 | 约 268K tokens | 约 1.58M tokens |
+
+说明：
+- 核显负责显示不会占 4060 的 8GB 显存；运行时在 Windows「设置 → 系统 → 显示 → 图形」里把 Python/推理程序设为**高性能 NVIDIA GPU**，或在 NVIDIA 控制面板指定独显运行。
+- 如果你说的是 **BIOS/核显共享内存**：设 **1–2GB** 就够（只负责桌面/显示输出），不要设 6–7GB，否则 16GB 内存会被核显挤掉太多。
+- 32K 纯显存刚好约 6.78GB，属于贴线；要满足“不低于 6.78GB”更稳的是 **36K ≈6.98GB**。混合版 24K ≈7.01GB、32K ≈7.48GB，都不超过 8GB。
+
+## 4. 能力取舍
 
 - 纯显存版 7.77B / 0.89B 激活：8GB 纯显存能直接放下，速度最快；能力相对 14.77B 混合版和 33B 原型会低。
 - 混合版 14.77B / 1.15B 激活：体积约为 33B-A3B 的 45%，4bit 文件减半，保留 28 层混合注意力、160 专家 top-4、Engram、MTP、多模态；部分专家放内存，速度比纯显存版慢，但比 33B 混合版压力小得多。
 - 没有“8GB 纯显存且相对 33B 不降能力”的物理方案；想完全不降只能回到 33B 4bit 混合卸载，但那需要 32GB 内存起步。
 
-## 4. 训练/蒸馏与部署路线
+## 5. 训练/蒸馏与部署路线
 
 1. 当前仓库只有架构和配置，**没有这两套配置的训练权重**；需先用 33B-A3B 或现成开源教师蒸馏出权重，再导出 4bit（NF4/AWQ/GPTQ group 64）。
 2. 蒸馏顺序：文本优先（logits KD + 隐藏状态对齐，MTP loss 0.1）→ 长上下文课程（8K→32K→128K）→ 视觉/音频。
 3. 推理运行时：Ollama/llama.cpp 不识别 QW 自定义混合结构（MLA + DeltaNet + Mamba-2），需要仓库 `modeling_fusion.py` 的 PyTorch 推理或后续自写 CUDA/Triton 后端；混合版还需支持把部分路由专家放内存、热点专家/主干放显存。
 4. 导出 4bit 后用 `ported/adapters/fp8_validation.py` 同口径做量化门禁（cosine ≥0.999、top-1 ≥0.99 再晋级）。
 
-## 5. 复现验证
+## 6. 复现验证
 
 ```bash
 python3 ported/tests/test_4060_budget.py
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
 python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 1.5
+python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 0.8
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --reserve 0.8 --gpu-weight 4.8 --ram 16 --reserve-ram 6.0
 ```

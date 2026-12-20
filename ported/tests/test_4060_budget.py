@@ -38,6 +38,23 @@ class Test4060Budget(unittest.TestCase):
         self.assertGreaterEqual(b["max_context_expanded_kv"], 32000)
         self.assertGreaterEqual(b["max_context_compressed_kv"], 500000)
 
+    def test_vram_floor_678gb(self):
+        """显存占用目标：不低于 6.78GB，且不超过 8GB（核显负责显示）。"""
+        bp = compute_budget(self.cfg, vram_gb=8.0, reserve_gb=0.8)
+        pure_36k = bp["weight_4bit_with_scales_GB"] + 0.8 + 36864 * bp["kv_expanded_bytes_per_token"] / 1e9
+        self.assertGreaterEqual(pure_36k, 6.78)
+        self.assertLessEqual(pure_36k, 8.0)
+
+        bh = compute_hybrid_budget(self.hybrid_cfg, vram_gb=8.0, ram_gb=16.0,
+                                   reserve_vram_gb=0.8, reserve_ram_gb=6.0, gpu_weight_gb=4.8)
+        self.assertTrue(bh["fits_hybrid"])
+        kv = bh["kv_expanded_bytes_per_token"] / 1e9
+        hybrid_24k = 4.8 + 0.8 + 24576 * kv
+        hybrid_32k = 4.8 + 0.8 + 32768 * kv
+        self.assertGreaterEqual(hybrid_24k, 6.78)
+        self.assertLessEqual(hybrid_24k, 8.0)
+        self.assertLessEqual(hybrid_32k, 8.0)
+
     def test_model_builds_on_meta(self):
         total, _, _, _, _ = count(self.cfg)
         with torch.device("meta"):
