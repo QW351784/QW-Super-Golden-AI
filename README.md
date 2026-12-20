@@ -72,7 +72,7 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config_10t.json` | 与 `config.json` 相同的 10T 配置，便于按名字取用 |
 | `config_33b.json` | 33B 原型配置（用于小规模验证） |
 | `config_4060_8g.json` | **RTX 4060 8GB 纯显存版**：7.77B 总参 / 0.89B 激活，4bit 约 4.37GB |
-| `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.78GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10GB（3.51GB 权重 + 6.60GB KV = 10.11GB，150K 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
+| `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.78GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10.2GB（3.51GB 权重 + 6.72GB KV = 10.23GB，152K 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
 | `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |
 | `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
 | `count_params.py` | 按公式统计参数量，不分配显存 |
@@ -127,7 +127,7 @@ python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
 python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 1.5
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 0.8
 python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --reserve 0.8 --gpu-weight 4.8 --ram 16 --reserve-ram 6.0
-python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 0.8 --reserve-ram 0 --gpu-weight 4.8 --context 150000 --gpu-kv 2.0 --min-gpu 6.78 --min-ram-ai 10.0
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 0.8 --reserve-ram 0 --gpu-weight 4.8 --context 152000 --gpu-kv 2.0 --min-gpu 6.78 --min-ram-ai 10.2
 python3 train_qw.py --config config_tiny.json --steps 20
 ```
 
