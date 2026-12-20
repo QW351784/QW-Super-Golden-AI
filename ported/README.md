@@ -28,7 +28,7 @@ ported/
 │   └── trainer.py        # 最小训练循环
 ├── ACCELERATION.md       # 加速清单：结构级 / 推理引擎级 / 量化硬件级
 ├── RESCREEN_1214.md      # 1214 复筛：接管了哪 4 个维度、哪 4 家抢不走、证据与口径
-├── LEARN_2026-12.md      # 2026-12-20 开源学习清单：记忆力/推理/速度/节能谁更强 + 第二批 18 条可借鉴设计
+├── LEARN_2026-12.md      # 2026-12-20 开源学习清单（三批）：谁更强 + 18 条可借鉴设计 + 工程系统/训练稳定性/Tokenizer/RL
 ├── recipes/
 │   ├── transfer_manifest.json
 │   ├── data_mix.json
