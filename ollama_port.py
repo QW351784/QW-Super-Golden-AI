@@ -1,12 +1,16 @@
-"""把 QW 混合版映射为 Ollama/llama.cpp 支持的标准 GQA+MoE 架构，并保持原 4060 预算。
+"""把 QW 混合版映射为 Ollama/llama.cpp 支持的 Qwen3-Next 混合结构。
 
-目标（与 config_hybrid_4060_16g.json 对齐）：
-- 总参数约 14.77B，每 token 激活约 1.16B（原 1.15B，略高）；
-- 4bit 权重（含 scale，0.5625 B/参数）约 8.31GB；
-- expanded KV 同为 56KB/token（28 层 * 4 个 KV head * 128 * K/V * FP16）；
-- 152,152 tokens 上下文：显存 7.60GB（>=6.789GB 且 <=8GB），AI 自身内存 10.234GB（>=10.234GB）。
+采用 qwen3next：21 层 Gated DeltaNet（线性注意力）+ 7 层 Gated Attention（全注意力，3:1 交替）+ MoE，
+把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
-注意：这只是标准结构、预算和 Ollama 运行时配置生成器；真正推理仍需要权重（训练或已有标准权重转换）。
+目标（对齐 config_hybrid_4060_16g.json）：
+- 总参数约 14.774B（原 14.7717B，+0.014%）；
+- 每 token 激活约 1.170B（原 1.153B，+1.4%，不降）；
+- 4bit 权重（含 scale，0.5625 B/参数）约 8.310GB；
+- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → expanded KV 56KB/token；
+- 152,152 tokens：显存 7.60GB（>=6.789GB 且 <=8GB），AI 自身内存 10.234GB（>=10.234GB）。
+
+注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
 
 from __future__ import annotations
@@ -18,7 +22,8 @@ from pathlib import Path
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
 VRAM_GB = 8.0
 GPU_RESERVE_GB = 0.8
-GPU_WEIGHT_GB = 4.8
+# 新结构权重比旧版多约 1.1MB；把这 1.1MB 放 GPU，RAM 仍精确落在 10.234GB。
+GPU_WEIGHT_GB = 4.8011
 GPU_KV_GB = 2.0
 CONTEXT_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
@@ -32,36 +37,56 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> dict:
 
 
 def count_standard(cfg: dict) -> dict:
-    """按标准 Qwen2MoE/GQA 结构统计参数量（词嵌入与 lm_head 共享）。"""
+    """按 Qwen3-Next 官方层定义计数：Gated DeltaNet 层 + Gated Attention 层 + MoE 层。"""
     d = cfg["hidden_size"]
     L = cfg["num_hidden_layers"]
     H = cfg["num_attention_heads"]
     KV = cfg["num_key_value_heads"]
     hd = cfg["head_dim"]
     vocab = cfg["vocab_size"]
-    dense_layers = cfg["first_k_dense_replace"]
-    dense_inter = cfg["intermediate_size"]
+    interval = cfg["full_attention_interval"]
+    full_layers = L // interval
+    linear_layers = L - full_layers
+    nk = cfg["linear_num_key_heads"]
+    nv = cfg["linear_num_value_heads"]
+    kdim = cfg["linear_key_head_dim"]
+    vdim = cfg["linear_value_head_dim"]
+    ker = cfg["linear_conv_kernel_dim"]
     E = cfg["num_experts"]
     topk = cfg["num_experts_per_tok"]
     ff = cfg["moe_intermediate_size"]
-    ff_shared = cfg["shared_expert_intermediate_size"]
+    fs = cfg["shared_expert_intermediate_size"]
 
     embed = vocab * d
-    gqa = L * (d * H * hd + 2 * d * KV * hd + d * H * hd)
-    dense = dense_layers * 3 * d * dense_inter
-    moe_layers = L - dense_layers
-    router = d * E
-    experts = E * 3 * d * ff
-    shared = 3 * d * ff_shared
-    norms = L * 2 * d
-    total = embed + gqa + dense + moe_layers * (router + experts + shared) + norms
-    active = gqa + dense + moe_layers * (router + topk * 3 * d * ff + shared)
+    # Gated Attention：q_proj 输出 [q | gate]，双倍 width；K/V 按 KV 头。
+    full_attn = full_layers * (
+        d * (2 * H * hd) + 2 * d * (KV * hd) + (H * hd) * d + 2 * hd
+    )
+    # Gated DeltaNet：in_proj_qkvz (q,k,v,z) + in_proj_ba + depthwise conv1d + gated norm + out_proj。
+    kt = nk * kdim
+    vt = nv * vdim
+    conv_dim = 2 * kt + vt
+    linear_attn = linear_layers * (
+        d * (2 * kt + 2 * vt) + d * (2 * nv) + conv_dim * ker + vt * d + vdim
+    )
+    # 每层 MoE：router + 路由专家 + 共享专家 + shared_expert_gate + 2 个 RMSNorm。
+    moe_per_layer = d * E + E * 3 * d * ff + 3 * d * fs + d + 2 * d
+    moe = L * moe_per_layer
+    active_moe_per_layer = d * E + topk * 3 * d * ff + 3 * d * fs + d + 2 * d
+
+    total = embed + full_attn + linear_attn + moe + d
+    active = full_attn + linear_attn + L * active_moe_per_layer
     return {
         "total_params": total,
         "active_params": active,
         "total_params_B": round(total / 1e9, 4),
         "active_params_B": round(active / 1e9, 4),
         "weight_4bit_GB": round(total * WEIGHT_BYTES_PER_PARAM / 1e9, 4),
+        "full_attention_layers": full_layers,
+        "linear_attention_layers": linear_layers,
+        "full_attention_params": full_attn,
+        "linear_attention_params": linear_attn,
+        "moe_params": moe,
         "experts": E,
         "experts_per_tok": topk,
         "layers": L,
@@ -72,8 +97,26 @@ def count_standard(cfg: dict) -> dict:
 
 
 def kv_bytes_per_token(cfg: dict, kv_bytes: int = 2) -> int:
-    """标准 GQA 的 expanded KV：K 和 V 各 kv_heads*head_dim 个元素。"""
-    return int(cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * cfg["head_dim"] * 2 * kv_bytes)
+    """只统计全注意力层；Gated DeltaNet 层是固定大小的 recurrent state，不随长度增长。"""
+    full_layers = cfg["num_hidden_layers"] // cfg["full_attention_interval"]
+    return int(full_layers * cfg["num_key_value_heads"] * cfg["head_dim"] * 2 * kv_bytes)
+
+
+def prefill_flops_estimate(cfg: dict, context_tokens: int = CONTEXT_TOKENS) -> dict:
+    """粗略预填充算力：全注意力二次项 + 激活参数线性项（单位 TFLOPs）。"""
+    c = count_standard(cfg)
+    full_layers = c["full_attention_layers"]
+    H = cfg["num_attention_heads"]
+    hd = cfg["head_dim"]
+    # 每个 query-key 对、每层：QK(hd MAC) + AV(hd MAC) = 2*hd MAC = 4*hd FLOPs / head。
+    attn_flops = full_layers * H * 4 * hd * (context_tokens * context_tokens / 2) / 1e12
+    active_flops = 2 * c["active_params"] * context_tokens / 1e12
+    return {
+        "context_tokens": context_tokens,
+        "attention_TFLOPs": round(attn_flops, 2),
+        "active_param_TFLOPs": round(active_flops, 2),
+        "total_TFLOPs": round(attn_flops + active_flops, 2),
+    }
 
 
 def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
@@ -116,26 +159,32 @@ def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
 
 
 def gguf_metadata(cfg: dict) -> dict:
-    """生成 qwen2moe GGUF 的关键 metadata（供导出器/转换脚本核对）。"""
+    """生成 qwen3next GGUF 的关键 metadata（供导出器/转换脚本核对）。"""
     return {
-        "general.architecture": cfg["model_type"],
-        "general.name": "QW-Super-Golden-AI-Ollama-GQA-MoE",
+        "general.architecture": "qwen3next",
+        "general.name": "QW-Super-Golden-AI-Ollama-Qwen3Next-Hybrid",
         "general.file_type": 2,
-        "qwen2moe.context_length": cfg["max_position_embeddings"],
-        "qwen2moe.embedding_length": cfg["hidden_size"],
-        "qwen2moe.block_count": cfg["num_hidden_layers"],
-        "qwen2moe.feed_forward_length": cfg["intermediate_size"],
-        "qwen2moe.attention.head_count": cfg["num_attention_heads"],
-        "qwen2moe.attention.head_count_kv": cfg["num_key_value_heads"],
-        "qwen2moe.attention.key_length": cfg["head_dim"],
-        "qwen2moe.attention.value_length": cfg["head_dim"],
-        "qwen2moe.attention.layer_norm_rms_epsilon": cfg["rms_norm_eps"],
-        "qwen2moe.rope.freq_base": cfg["rope_theta"],
-        "qwen2moe.expert_count": cfg["num_experts"],
-        "qwen2moe.expert_used_count": cfg["num_experts_per_tok"],
-        "qwen2moe.expert_feed_forward_length": cfg["moe_intermediate_size"],
-        "qwen2moe.expert_shared_feed_forward_length": cfg["shared_expert_intermediate_size"],
-        "qwen2moe.attention.sliding_window": 0,
+        "qwen3next.context_length": cfg["max_position_embeddings"],
+        "qwen3next.embedding_length": cfg["hidden_size"],
+        "qwen3next.block_count": cfg["num_hidden_layers"],
+        "qwen3next.feed_forward_length": cfg["intermediate_size"],
+        "qwen3next.attention.head_count": cfg["num_attention_heads"],
+        "qwen3next.attention.head_count_kv": cfg["num_key_value_heads"],
+        "qwen3next.attention.key_length": cfg["head_dim"],
+        "qwen3next.attention.value_length": cfg["head_dim"],
+        "qwen3next.rope.freq_base": cfg["rope_theta"],
+        "qwen3next.rope.dimension_count": int(cfg["head_dim"] * cfg["partial_rotary_factor"]),
+        "qwen3next.attention.layer_norm_rms_epsilon": cfg["rms_norm_eps"],
+        "qwen3next.expert_count": cfg["num_experts"],
+        "qwen3next.expert_used_count": cfg["num_experts_per_tok"],
+        "qwen3next.expert_feed_forward_length": cfg["moe_intermediate_size"],
+        "qwen3next.expert_shared_feed_forward_length": cfg["shared_expert_intermediate_size"],
+        "qwen3next.ssm.conv_kernel": cfg["linear_conv_kernel_dim"],
+        "qwen3next.ssm.state_size": cfg["linear_key_head_dim"],
+        "qwen3next.ssm.group_count": cfg["linear_num_key_heads"],
+        "qwen3next.ssm.time_step_rank": cfg["linear_num_value_heads"],
+        "qwen3next.ssm.inner_size": cfg["linear_num_value_heads"] * cfg["linear_value_head_dim"],
+        "qwen3next.full_attention_interval": cfg["full_attention_interval"],
         "tokenizer.ggml.model": "gpt2",
         "tokenizer.ggml.pre": "qwen2",
         "tokenizer.ggml.bos_token_id": 151643,
@@ -173,13 +222,14 @@ def report(cfg: dict) -> dict:
         "config": cfg,
         "count": count_standard(cfg),
         "memory": memory_plan(cfg),
+        "prefill_152k": prefill_flops_estimate(cfg, CONTEXT_TOKENS),
         "runtime_env": runtime_env(),
         "gguf_metadata": gguf_metadata(cfg),
     }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="QW 混合版 -> Ollama 标准 GQA+MoE 结构与预算")
+    ap = argparse.ArgumentParser(description="QW 混合版 -> Ollama Qwen3-Next 混合结构与预算")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-modelfile", default="", help="写出 Modelfile 路径")
@@ -191,13 +241,14 @@ def main():
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
         return
-    c = r["count"]; m = r["memory"]
-    print(f"标准架构：{cfg['model_type']}（GQA {c['attention_heads']}/{c['kv_heads']} 头，"
-          f"{c['layers']} 层，{c['experts']} 专家 top-{c['experts_per_tok']}）")
+    c = r["count"]; m = r["memory"]; p = r["prefill_152k"]
+    print(f"标准混合架构：qwen3next（{c['full_attention_layers']} 层 Gated Attention + "
+          f"{c['linear_attention_layers']} 层 Gated DeltaNet，MoE {c['experts']} 专家 top-{c['experts_per_tok']}）")
     print(f"总参数：{c['total_params_B']:.4f}B；每 token 激活：{c['active_params_B']:.4f}B；"
           f"4bit 权重（含 scale）：{c['weight_4bit_GB']:.3f}GB")
-    print(f"KV：{m['kv_KB_per_token']:.1f}KB/token；上下文：{m['context_tokens']} tokens")
-    print(f"RTX 4060 显存：{m['gpu_weight_GB']:.2f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
+    print(f"KV：{m['kv_KB_per_token']:.1f}KB/token；上下文：{m['context_tokens']} tokens；"
+          f"152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
+    print(f"RTX 4060 显存：{m['gpu_weight_GB']:.3f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
           f"距 8GB 余 {m['gpu_slack_GB']:.3f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
