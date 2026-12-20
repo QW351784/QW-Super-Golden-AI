@@ -71,9 +71,11 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config.json` | **10T 主配置**（默认，878B 激活 / 1.05M 上下文） |
 | `config_10t.json` | 与 `config.json` 相同的 10T 配置，便于按名字取用 |
 | `config_33b.json` | 33B 原型配置（用于小规模验证） |
+| `config_4060_8g.json` | **RTX 4060 8GB 纯显存定制配置**：7.77B 总参 / 0.89B 激活，4bit 约 4.37GB（详见 `ported/PLAN_4060_8GB.md`） |
 | `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |
 | `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
 | `count_params.py` | 按公式统计参数量，不分配显存 |
+| `vram_budget.py` | 按配置估算 4bit 权重、MLA KV 与各显卡最大上下文 |
 | `test_forward.py` | 前向/反向/多模态注入/过拟合验证 |
 | `train_tiny.py` | 原始 tiny 过拟合验证，产出 `train_log.csv` |
 | `train_qw.py` | 移植层训练入口（WSD/checkpoint/数据/蒸馏组件） |
@@ -117,8 +119,10 @@ python3 train_tiny.py
 ```bash
 python3 ported/tests/test_ported.py
 python3 ported/tests/test_fast_paths.py      # 优化路径等价性单测（7 项）
+python3 ported/tests/test_4060_budget.py     # 4060 8GB 纯显存配置预算检查
 python3 ported/bench_fast_paths.py           # CPU 微基准（可复现）
 python3 ported/adapters/fp8_validation.py --config config_tiny.json
+python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
 python3 train_qw.py --config config_tiny.json --steps 20
 ```
 
