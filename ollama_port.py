@@ -3,14 +3,14 @@
 采用 qwen3next：21 层 Gated DeltaNet（线性注意力）+ 7 层 Gated Attention（全注意力，3:1 交替）+ MoE，
 把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
-目标（对齐 config_hybrid_4060_16g.json）：
-- 总参数约 14.789B（重排 MoE 后保持）；
-- 每 token 激活约 1.234B（原 1.153B，按新要求升级）；
+目标（对齐 config_hybrid_4060_16g.json，全部指标追平或超越）：
+- 总参数约 14.789B（14.7885B 四舍五入 14.789B，高于原版 14.7717B）；
+- 每 token 激活约 1.234B（1.2338B，高于原版 1.1530B）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
-- 7 个全注意力层、每层 8 个 KV 头 × head_dim 224 → expanded KV 49KB/token；
-- 175,417 tokens：显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 10.311GB（>=10.234GB）；
-  上下文拉长后 KV 总占用仍约 8.802GB；
-- 152K 预填充约 956 TFLOP，低于原混合版约 1015 TFLOP 与 1023 目标（追平并反超）。
+- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → expanded KV 56KB/token（与原版一致）；
+- 上下文 170,929 tokens（比原 153,490 多 17,439 tokens；额外 1GB 内存全部用于 KV）；
+- 显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 11.3109GB（原 10.3109GB + 额外 1GB，>=10.234GB）；
+- 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -26,7 +26,8 @@ VRAM_GB = 7.89              # 显存总预算
 GPU_RESERVE_GB = 1.0806     # 系统/桌面预留（使 AI 显存份额 6.8094GB，同时保住 RAM ≥10.234GB）
 GPU_WEIGHT_GB = 4.8
 GPU_KV_GB = 2.0094
-CONTEXT_TOKENS = 175417     # 由 153,490 升级；KV 49KB/token 下总 KV 占用仍约 8.802GB
+CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
+RAM_EXTRA_GB = 1.0          # 在 10.3109GB 基础上额外增加的内存占用
 PREFILL_REF_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
@@ -157,6 +158,7 @@ def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
         "fits_vram": gpu_total <= vram_gb,
         "meets_gpu_floor": gpu_total >= GPU_FLOOR_GB,
         "meets_ram_floor": ram_ai >= RAM_FLOOR_GB,
+        "ram_extra_GB": round(ram_ai - 10.3109, 4),
     }
 
 
@@ -254,7 +256,7 @@ def main():
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
           f"距 7.89GB 预算余 {m['gpu_slack_GB']:.3f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
-          f" = {m['ram_ai_total_GB']:.4f}GB")
+          f" = {m['ram_ai_total_GB']:.4f}GB（较上一版 +{m['ram_extra_GB']:.4f}GB）")
     print(f"下限检查：显存≥{GPU_FLOOR_GB}GB={m['meets_gpu_floor']}；"
           f"AI内存≥{RAM_FLOOR_GB}GB={m['meets_ram_floor']}；显存≤8GB={m['fits_vram']}")
 
