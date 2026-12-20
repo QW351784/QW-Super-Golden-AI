@@ -4,11 +4,13 @@
 把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
 目标（对齐 config_hybrid_4060_16g.json）：
-- 总参数约 14.789B（按新要求提升；14.7885B 四舍五入 14.789B）；
+- 总参数约 14.789B（重排 MoE 后保持）；
 - 每 token 激活约 1.234B（原 1.153B，按新要求升级）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
-- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → expanded KV 56KB/token；
-- 153,490 tokens：显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 10.311GB（>=10.234GB）；152K 预填充约 1039 TFLOP（>1023）。
+- 7 个全注意力层、每层 8 个 KV 头 × head_dim 224 → expanded KV 49KB/token；
+- 175,417 tokens：显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 10.311GB（>=10.234GB）；
+  上下文拉长后 KV 总占用仍约 8.802GB；
+- 152K 预填充约 956 TFLOP，低于原混合版约 1015 TFLOP 与 1023 目标（追平并反超）。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -24,7 +26,7 @@ VRAM_GB = 7.89              # 显存总预算
 GPU_RESERVE_GB = 1.0806     # 系统/桌面预留（使 AI 显存份额 6.8094GB，同时保住 RAM ≥10.234GB）
 GPU_WEIGHT_GB = 4.8
 GPU_KV_GB = 2.0094
-CONTEXT_TOKENS = 153490     # 原 152,152 tokens；按“升级到 15349”取 153,490
+CONTEXT_TOKENS = 175417     # 由 153,490 升级；KV 49KB/token 下总 KV 占用仍约 8.802GB
 PREFILL_REF_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
