@@ -12,9 +12,9 @@
 | 稀疏索引注意力 | DeepSeek V4.1 DSA、GLM-5.3 IndexShare | top-k 选 token；跨层共享 indexer | 每 token 只读 top-k KV | 已实现 DSIndexer + 4 层共享 |
 | CSA2 两级索引 + 跨层 KV 复用 | DeepSeek-V4.1-Flash-1214 | SWA 128 + Compressor/Indexer（top-512）+ candidate block（8×top-2048 块）；KV 源层 `[2,8,14,20]`，indexer 共享 8 层 | 官方论文：全局 KV cache 890 B/token（约 V4-Flash 的 1/4）；持久 KV 约 1/8（SWA Bounded Replay） | DSIndexer 已有；candidate block 与 FP4 KV 未实现 |
 | Hyper-Connections | DeepSeek-V4.1-1214、GLM-5.3 mHC | `hc_mult=4`、20 轮 Sinkhorn 残差流 | 改善深层残差/训练稳定性 | 未实现 |
-| 非对称 CED | DeepSeek-V4.1-1214 | prefill 激活 8B / decode 激活 16B | 长输入 Agent 负载更省算力 | QW 当前统一按 120B 激活口径，未区分阶段 |
+| 非对称 CED | DeepSeek-V4.1-1214 | prefill 激活 8B / decode 激活 16B | 长输入 Agent 负载更省算力 | QW 当前统一按 878B 激活口径，未区分阶段 |
 | MLA 低秩 KV | DeepSeek V4.1、Kimi K3.1 Pro | kv_lora 512/4096 | KV cache 体积大幅压缩 | 已实现 |
-| MoE 少激活 | 九家全部 | 16B / 3B / 12B / 18B / 42B 激活 | 算力只花在激活专家上 | 已实现 top-7 + 1 共享 |
+| MoE 少激活 | 九家全部 | 16B / 3B / 12B / 18B / 42B 激活 | 算力只花在激活专家上 | 已实现 top-87 + 1 共享 |
 | MTP / 草稿模型 | DeepSeek MTP、Qwen4 MTP-3、MiMo DFlash | 并行预测多个 token 再验证 | Qwen4 单 H100 单请求 222→270 tok/s（MTP-3） | 有 MTP 2 层；投机验证见 `adapters/speculative.py` |
 | DFlash 块级投机 | MiMo V2.6 Pro | 5 层 SWA drafter，block 8，一次出 7 token | 接受长度 Coding 6.30 / Math 5.56 / Agent 4.29 | 适配器 + 配方已加 |
 | DSpark 块级投机 | DeepSeek-V4.1-Flash-1214 | 3 层 draft、block 5、noise token 128799、目标层 `[37,38,39]`、Markov rank 256 + confidence head、draft 专家 128 选 3 | 官方称 1214 用并行工具调用 + 投机缩短端到端耗时，输出长度近似不变 | 配方已加；草稿 token 构造 / Markov 偏置 / 置信度头已搬进 `speculative.py` |

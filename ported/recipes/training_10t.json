@@ -5,7 +5,7 @@
   "lr": {"base": 1.2e-4, "schedule": "WSD", "warmup_steps": 2000, "stable_ratio": 0.8, "min_ratio": 0.1},
   "batch": {"seq_len": 8192, "tokens_per_step": 33554432, "grad_accum": 1024},
   "precision": {"compute": "bf16", "router": "fp32", "fp8_ready": true},
-  "moe": {"aux_free_bias_rate": 0.001, "z_loss": 0.0001, "top_k": 7},
+  "moe": {"aux_free_bias_rate": 0.001, "z_loss": 0.0001, "top_k": 87},
   "mtp": {"weight": 0.1, "num_layers": 2},
   "checkpoint": {"every_steps": 500, "keep_last_n": 4}
 }
