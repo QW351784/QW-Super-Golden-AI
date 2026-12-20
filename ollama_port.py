@@ -4,11 +4,11 @@
 把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
 目标（对齐 config_hybrid_4060_16g.json）：
-- 总参数约 14.774B（原 14.7717B，+0.014%）；
-- 每 token 激活约 1.170B（原 1.153B，+1.4%，不降）；
-- 4bit 权重（含 scale，0.5625 B/参数）约 8.310GB；
+- 总参数约 14.789B（按新要求提升；14.7885B 四舍五入 14.789B）；
+- 每 token 激活约 1.234B（原 1.153B，按新要求升级）；
+- 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
 - 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → expanded KV 56KB/token；
-- 152,152 tokens：显存 7.60GB（>=6.789GB 且 <=8GB），AI 自身内存 10.234GB（>=10.234GB）。
+- 153,490 tokens：显存 7.89GB 预算（>=6.789GB 且 <=8GB），AI 自身内存约 10.311GB（>=10.234GB）；152K 预填充约 1039 TFLOP（>1023）。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -20,12 +20,12 @@ import json
 from pathlib import Path
 
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
-VRAM_GB = 8.0
-GPU_RESERVE_GB = 0.8
-# 新结构权重比旧版多约 1.1MB；把这 1.1MB 放 GPU，RAM 仍精确落在 10.234GB。
-GPU_WEIGHT_GB = 4.8011
-GPU_KV_GB = 2.0
-CONTEXT_TOKENS = 152152
+VRAM_GB = 7.89              # 显存总预算
+GPU_RESERVE_GB = 1.0806     # 系统/桌面预留（使 AI 显存份额 6.8094GB，同时保住 RAM ≥10.234GB）
+GPU_WEIGHT_GB = 4.8
+GPU_KV_GB = 2.0094
+CONTEXT_TOKENS = 153490     # 原 152,152 tokens；按“升级到 15349”取 153,490
+PREFILL_REF_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
 DEFAULT_CONFIG = Path(__file__).with_name("config_ollama_4060.json")
@@ -205,7 +205,7 @@ def runtime_env() -> dict:
 
 
 def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf") -> str:
-    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存 7.60GB 左右。"""
+    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 7.89GB 左右。"""
     return "\n".join([
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
@@ -222,7 +222,7 @@ def report(cfg: dict) -> dict:
         "config": cfg,
         "count": count_standard(cfg),
         "memory": memory_plan(cfg),
-        "prefill_152k": prefill_flops_estimate(cfg, CONTEXT_TOKENS),
+        "prefill_152k": prefill_flops_estimate(cfg, PREFILL_REF_TOKENS),
         "runtime_env": runtime_env(),
         "gguf_metadata": gguf_metadata(cfg),
     }
@@ -250,7 +250,7 @@ def main():
           f"152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
     print(f"RTX 4060 显存：{m['gpu_weight_GB']:.3f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
-          f"距 8GB 余 {m['gpu_slack_GB']:.3f}GB")
+          f"距 7.89GB 预算余 {m['gpu_slack_GB']:.3f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
           f" = {m['ram_ai_total_GB']:.4f}GB")
     print(f"下限检查：显存≥{GPU_FLOOR_GB}GB={m['meets_gpu_floor']}；"

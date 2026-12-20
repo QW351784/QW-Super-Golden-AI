@@ -22,11 +22,10 @@ class TestOllamaPort(unittest.TestCase):
     def test_params_and_weight_match_qw_hybrid(self):
         c = ollama_port.count_standard(self.cfg)
         total, active, _, _, _ = fusion_count(self.fusion)
-        # 原混合版：14.7717B 总参 / 1.1530B 激活 / 8.3091GB 4bit 权重
-        self.assertAlmostEqual(c["total_params_B"], total / 1e9, delta=0.01)
-        self.assertGreaterEqual(c["active_params_B"], active / 1e9)   # 略高，不降
-        self.assertLess(c["active_params_B"], 1.20)
-        self.assertAlmostEqual(c["weight_4bit_GB"], 8.31, delta=0.01)
+        # 按新要求：总参 14.789B、每 token 激活 1.234B、4bit 权重 8.319GB
+        self.assertAlmostEqual(c["total_params_B"], 14.789, delta=0.01)
+        self.assertAlmostEqual(c["active_params_B"], 1.234, delta=0.002)
+        self.assertAlmostEqual(c["weight_4bit_GB"], 8.319, delta=0.005)
         self.assertEqual(c["full_attention_layers"], 7)
         self.assertEqual(c["linear_attention_layers"], 21)
 
@@ -39,14 +38,15 @@ class TestOllamaPort(unittest.TestCase):
 
     def test_memory_plan_keeps_previous_budget(self):
         m = ollama_port.memory_plan(self.cfg)
-        self.assertEqual(m["context_tokens"], 152152)
-        self.assertAlmostEqual(m["gpu_total_GB"], 7.60, places=2)
-        self.assertAlmostEqual(m["ram_ai_total_GB"], 10.234, places=3)
+        self.assertEqual(m["context_tokens"], 153490)
+        self.assertAlmostEqual(m["gpu_total_GB"], 7.89, places=2)
+        self.assertGreaterEqual(m["ram_ai_total_GB"], 10.234)
+        self.assertAlmostEqual(m["ram_ai_total_GB"], 10.311, places=3)
         self.assertTrue(m["fits_vram"])
         self.assertTrue(m["meets_gpu_floor"])
         self.assertTrue(m["meets_ram_floor"])
-        self.assertEqual(m["gpu_kv_tokens"], 34877)
-        self.assertEqual(m["ram_kv_tokens"], 117275)
+        self.assertEqual(m["gpu_kv_tokens"], 35041)
+        self.assertEqual(m["ram_kv_tokens"], 118449)
 
     def test_long_context_prefill_closes_gap(self):
         new = ollama_port.prefill_flops_estimate(self.cfg, 152152)
@@ -55,20 +55,24 @@ class TestOllamaPort(unittest.TestCase):
         _, active, _, _, _ = fusion_count(self.fusion)
         orig_active = 2 * active * 152152 / 1e12
         orig_total = orig_attn + orig_active
-        self.assertLess(new["total_TFLOPs"], orig_total * 1.05)  # 差距从约 3 倍压到 <5%
+        self.assertGreater(new["total_TFLOPs"], 1023)
+        self.assertLess(new["total_TFLOPs"], orig_total * 1.04)  # 比上一版 3 倍差距大幅压低
         self.assertEqual(new["attention_TFLOPs"] > 600, True)
+        self.assertAlmostEqual(new["attention_TFLOPs"], orig_attn, delta=1.0)
 
     def test_metadata_and_modelfile(self):
         meta = ollama_port.gguf_metadata(self.cfg)
         self.assertEqual(meta["general.architecture"], "qwen3next")
         self.assertEqual(meta["qwen3next.full_attention_interval"], 4)
-        self.assertEqual(meta["qwen3next.expert_count"], 138)
+        self.assertEqual(meta["qwen3next.expert_count"], 269)
         self.assertEqual(meta["qwen3next.expert_used_count"], 6)
+        self.assertEqual(meta["qwen3next.expert_feed_forward_length"], 288)
+        self.assertEqual(meta["qwen3next.expert_shared_feed_forward_length"], 384)
         self.assertEqual(meta["qwen3next.attention.head_count_kv"], 8)
-        self.assertEqual(meta["qwen3next.ssm.group_count"], 8)
-        self.assertEqual(meta["qwen3next.ssm.inner_size"], 2048)
+        self.assertEqual(meta["qwen3next.ssm.group_count"], 16)
+        self.assertEqual(meta["qwen3next.ssm.inner_size"], 4096)
         mf = ollama_port.modelfile(self.cfg)
-        self.assertIn("PARAMETER num_ctx 152152", mf)
+        self.assertIn("PARAMETER num_ctx 153490", mf)
         self.assertIn("FROM ./qw-hybrid-4060-ollama.gguf", mf)
 
 

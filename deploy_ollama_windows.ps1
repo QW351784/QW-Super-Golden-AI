@@ -24,8 +24,8 @@ $env:OLLAMA_MODELS = $ModelsDir
 $env:OLLAMA_FLASH_ATTENTION = "1"
 [Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "f16", "User")
 $env:OLLAMA_KV_CACHE_TYPE = "f16"
-[Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "152152", "User")
-$env:OLLAMA_CONTEXT_LENGTH = "152152"
+[Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "153490", "User")
+$env:OLLAMA_CONTEXT_LENGTH = "153490"
 [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", "1", "User")
 $env:OLLAMA_NUM_PARALLEL = "1"
 [Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", "1", "User")
@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath ".\ollama_port.py") {
 } else {
   @"
 FROM ./$Gguf
-PARAMETER num_ctx 152152
+PARAMETER num_ctx 153490
 PARAMETER num_gpu 16
 PARAMETER num_batch 512
 PARAMETER num_predict 4096
