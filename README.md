@@ -73,6 +73,9 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config_33b.json` | 33B 原型配置（用于小规模验证） |
 | `config_4060_8g.json` | **RTX 4060 8GB 纯显存版**：7.77B 总参 / 0.89B 激活，4bit 约 4.37GB |
 | `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.789GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10.234GB（3.509GB 权重 + 6.725GB KV = 10.234GB，152,152 tokens 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
+| `config_ollama_4060.json` | **Ollama 标准结构转换版**：`qwen2moe`（28 层 GQA 16/4 头 + 168 专家 top-8 + 共享专家 808），14.772B 总参 / 1.161B 激活 / 4bit 8.309GB / KV 56KB per token；显存 7.60GB、AI 内存 10.234GB、上下文 152,152 tokens，与原混合版预算一致（详见 `ported/OLLAMA_PORT.md`） |
+| `ollama_port.py` | Ollama 标准结构参数、KV、显存/内存预算与 GGUF metadata / Modelfile 生成 |
+| `deploy_ollama_windows.ps1` | 本地 Windows 一键设置 Ollama 环境并创建模型（需先准备标准 GGUF 权重） |
 | `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |
 | `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
 | `count_params.py` | 按公式统计参数量，不分配显存 |
@@ -121,6 +124,8 @@ python3 train_tiny.py
 python3 ported/tests/test_ported.py
 python3 ported/tests/test_fast_paths.py      # 优化路径等价性单测（7 项）
 python3 ported/tests/test_4060_budget.py     # 4060 配置预算与显存占用 ≥6.789GB 检查
+python3 ported/tests/test_ollama_port.py     # Ollama 标准结构参数/预算/元数据检查
+python3 ollama_port.py --config config_ollama_4060.json   # 打印 Ollama 转换版预算与配置
 python3 ported/bench_fast_paths.py           # CPU 微基准（可复现）
 python3 ported/adapters/fp8_validation.py --config config_tiny.json
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
