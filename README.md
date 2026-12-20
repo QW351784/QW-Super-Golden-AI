@@ -111,7 +111,7 @@ python3 train_tiny.py
 - `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码 + DSpark 草稿布局/Markov 偏置/置信度头（`speculative.py`）。
 - `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板；`speculative.json` 记了 MiMo DFlash 与 DeepSeek 1214 DSpark 原值，`acceleration.json` 记了 25 条加速招数与 QW 状态。
 - `ported/RESCREEN_1214.md`：1214 升级后从 Kimi / Step-5 / Nemotron / Qwen4 手里接管了哪 4 个维度、哪 4 家抢不走、证据与口径问题。
-- `ported/LEARN_2026-12.md`：2026-12-20 开源模型学习清单，共三批——第一批谁在记忆力/推理/速度/节能上更强；第二批 18 条可借鉴设计（循环层三件套、LatentMoE、零计算专家、DFlash/DSpark/ZAYA 自投机、KV 分层、Granite Switch 路由等）；第三批工程系统与训练稳定性（DeepInfer、AgentENV、GateFloor/GroupClip、MuonClip、MXFP4 QAT、OmniSIFT、gpt-oss-safeguard 等）。
+- `ported/LEARN_2026-12.md`：2026-12-20 开源模型学习清单，共三批——第一批谁在记忆力/推理/速度/节能上更强；第二批 18 条可借鉴设计（循环层三件套、LatentMoE、零计算专家、DFlash/DSpark/ZAYA 自投机、KV 分层、Granite Switch 路由等）；第三批工程系统与训练稳定性（DeepInfer、AgentENV、GateFloor/GroupClip、MuonClip、MXFP4 QAT、OmniSIFT、gpt-oss-safeguard 等）；文末 **§10 是按「不训练、没卡、只本地部署」筛除后的可用清单**（排除需重训/权重未开/纯研究方向，保留可立即用项）。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 
 ```bash
