@@ -55,18 +55,18 @@ class Test4060Budget(unittest.TestCase):
         self.assertLessEqual(hybrid_24k, 8.0)
         self.assertLessEqual(hybrid_32k, 8.0)
 
-    def test_hybrid_ram_ai_floor_10_2gb(self):
-        """混合版：152K 上下文分层 KV，显存≥6.78GB 且 AI 自身内存≥10.2GB。"""
-        s = plan_hybrid_context(self.hybrid_cfg, 152000, vram_gb=8.0, reserve_vram_gb=0.8,
+    def test_hybrid_ram_ai_floor_10_23gb(self):
+        """混合版：152.1K 上下文分层 KV，显存≥6.78GB 且 AI 自身内存≥10.23GB。"""
+        s = plan_hybrid_context(self.hybrid_cfg, 152100, vram_gb=8.0, reserve_vram_gb=0.8,
                                 gpu_weight_gb=4.8, gpu_kv_gb=2.0, min_gpu_gb=6.78,
-                                min_ram_ai_gb=10.2)
+                                min_ram_ai_gb=10.23)
         self.assertTrue(s["fits_vram"])
         self.assertTrue(s["meets_gpu_floor"])
         self.assertTrue(s["meets_ram_ai_floor"])
         self.assertGreaterEqual(s["gpu_total_GB"], 6.78)
         self.assertLessEqual(s["gpu_total_GB"], 8.0)
-        self.assertGreaterEqual(s["ram_ai_total_GB"], 10.2)
-        self.assertEqual(s["gpu_kv_tokens"] + s["ram_kv_tokens"], 152000)
+        self.assertGreaterEqual(s["ram_ai_total_GB"], 10.23)
+        self.assertEqual(s["gpu_kv_tokens"] + s["ram_kv_tokens"], 152100)
 
     def test_model_builds_on_meta(self):
         total, _, _, _, _ = count(self.cfg)
