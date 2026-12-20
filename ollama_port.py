@@ -9,9 +9,9 @@
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
 - 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token（不变）；
 - 上下文 170,929 tokens；模型数据合计 8.3185 + 9.8017 = 18.1202GB 固定；
-- 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：通过代码把预填充批大小 num_batch 从 256 降到 128，
-  预留从 0.8GB 压到 0.70GB（省 0.10GB 临时工作区）；GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；
-  AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
+- 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：不改 num_batch（保持 256）、不改模型对象，
+  通过代码复用预填充工作缓冲把运行时预留从 0.8GB 压到 0.70GB（省 0.10GB）；
+  GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
 - 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
@@ -26,7 +26,7 @@ from pathlib import Path
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
 KV_CACHE_TYPE = "f16"       # 保持 f16 KV 不变
 VRAM_GB = 7.89              # 压回 7.89GB 显存预算
-GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区（num_batch 256→128，省 0.10GB）
+GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区（num_batch 保持 256，工作缓冲复用省 0.10GB）
 GPU_WEIGHT_GB = 4.8
 GPU_KV_GB = 2.39            # 7.89 - 0.70 - 4.8；GPU KV tokens 41,678，RAM KV tokens 129,251
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
@@ -234,7 +234,7 @@ def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf") -> str:
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
         "PARAMETER num_gpu 16",
-        "PARAMETER num_batch 128",
+        "PARAMETER num_batch 256",
         "PARAMETER num_predict 4096",
         "PARAMETER temperature 0.6",
         'SYSTEM """你是 QW超级黄金AI（QW-Super-Golden-AI），本地 4060 混合部署版。"""',
