@@ -122,9 +122,9 @@ def plan_hybrid_context(cfg: FusionConfig, context_tokens: int, vram_gb: float =
         "gpu_kv_tokens": gpu_kv_tokens,
         "gpu_kv_GB": round(gpu_kv_used, 2),
         "ram_kv_tokens": ram_kv_tokens,
-        "ram_kv_GB": round(ram_kv_used, 2),
+        "ram_kv_GB": round(ram_kv_used, 3),
         "gpu_total_GB": round(gpu_used, 2),
-        "ram_ai_total_GB": round(ram_ai, 2),
+        "ram_ai_total_GB": round(ram_ai, 3),
         "gpu_slack_GB": round(vram_gb - gpu_used, 2),
         "fits_vram": gpu_used <= vram_gb,
         "meets_gpu_floor": gpu_used >= min_gpu_gb,
@@ -181,7 +181,7 @@ def main():
         print("-" * 52)
         print(f"指定上下文拆分（{split['context_tokens']} tokens）：")
         print(f"4060 显存：权重 {split['gpu_weight_GB']:.2f} + 预留 {split['reserve_vram_GB']:.1f} + KV {split['gpu_kv_GB']:.2f}GB（{split['gpu_kv_tokens']} tokens） = {split['gpu_total_GB']:.2f}GB，距 8GB 余 {split['gpu_slack_GB']:.2f}GB")
-        print(f"AI 内存：权重 {split['ram_weight_GB']:.2f} + KV {split['ram_kv_GB']:.2f}GB（{split['ram_kv_tokens']} tokens） = {split['ram_ai_total_GB']:.2f}GB（不含系统/桌面）")
+        print(f"AI 内存：权重 {split['ram_weight_GB']:.2f} + KV {split['ram_kv_GB']:.3f}GB（{split['ram_kv_tokens']} tokens） = {split['ram_ai_total_GB']:.3f}GB（不含系统/桌面）")
         if args.min_gpu > 0 or args.min_ram_ai > 0:
             print(f"下限检查：显存≥{args.min_gpu:.2f}GB={split['meets_gpu_floor']}；AI内存≥{args.min_ram_ai:.2f}GB={split['meets_ram_ai_floor']}；显存不超8GB={split['fits_vram']}")
 
