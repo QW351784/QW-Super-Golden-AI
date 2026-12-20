@@ -22,8 +22,8 @@ if (-not (Test-Path -LiteralPath $ModelsDir)) {
 $env:OLLAMA_MODELS = $ModelsDir
 [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
 $env:OLLAMA_FLASH_ATTENTION = "1"
-[Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
-$env:OLLAMA_KV_CACHE_TYPE = "q8_0"
+[Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "f16", "User")
+$env:OLLAMA_KV_CACHE_TYPE = "f16"
 [Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "170929", "User")
 $env:OLLAMA_CONTEXT_LENGTH = "170929"
 [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", "1", "User")
@@ -47,7 +47,7 @@ if (Test-Path -LiteralPath ".\ollama_port.py") {
 FROM ./$Gguf
 PARAMETER num_ctx 170929
 PARAMETER num_gpu 16
-PARAMETER num_batch 512
+PARAMETER num_batch 256
 PARAMETER num_predict 4096
 PARAMETER temperature 0.6
 "@ | Set-Content -Encoding UTF8 $modelfile
@@ -55,4 +55,4 @@ PARAMETER temperature 0.6
 
 ollama create $ModelName -f $modelfile
 Write-Host "创建完成。先看占用：ollama ps；再运行：ollama run $ModelName"
-Write-Host "若显存低于 6.789GB，调大 Modelfile 中的 num_gpu；若超过 6.789GB，调小 num_gpu。"
+Write-Host "目标显存预算 7.6094GB；高于 7.6094GB 就调小 num_gpu。"

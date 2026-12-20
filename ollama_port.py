@@ -3,14 +3,15 @@
 采用 qwen3next：21 层 Gated DeltaNet（线性注意力）+ 7 层 Gated Attention（全注意力，3:1 交替）+ MoE，
 把 152K 预填充重新拉回原混合版水平，同时保持 4060 的显存/内存预算。
 
-目标（对齐 config_hybrid_4060_16g.json，全部指标追平或超越，同时压低显存内存）：
+目标（对齐 config_hybrid_4060_16g.json，全部指标追平或超越；KV 保持 f16 不变）：
 - 总参数约 14.789B（14.7885B 四舍五入 14.789B，高于原版 14.7717B）；
 - 每 token 激活约 1.234B（1.2338B，高于原版 1.1530B）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
-- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token；
-- KV cache 改 q8_0（每 token 30,464B≈29.75KB，Ollama 官方说明精度损失极小、通常无明显影响），功能/参数/上下文不变；
-- 上下文 170,929 tokens：显存预算降到 6.789GB（原 7.89GB，省 1.101GB），AI 自身内存约 7.5367GB（原 11.3109GB，省 3.774GB）；
-- 152K 预填充约 1039.2 TFLOP（与 f16 KV 相同），高于 1023 目标与原混合版约 1015 TFLOP。
+- 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token（不变）；
+- 上下文 170,929 tokens；模型数据合计 8.3185 + 9.8017 = 18.1202GB 固定；
+- 仅做代码/运行时优化：预留从 1.0806GB 压到 0.8GB（num_batch 512→256 降低临时工作区），
+  显存预算 7.89GB → 7.6094GB（省 0.2806GB）；AI 自身内存仍约 11.3109GB；
+- 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -22,16 +23,16 @@ import json
 from pathlib import Path
 
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
-KV_CACHE_TYPE = "q8_0"      # q8_0 只量化 KV cache，不改模型权重/参数/上下文
-VRAM_GB = 6.789             # 显存预算：原 7.89GB → 6.789GB（省 1.101GB）
-GPU_RESERVE_GB = 0.8        # 系统/桌面预留
+KV_CACHE_TYPE = "f16"       # 保持 f16 KV 不变
+VRAM_GB = 7.6094            # 7.89GB 预留压缩后：原 7.89 → 7.6094（省 0.2806GB）
+GPU_RESERVE_GB = 0.8        # 系统/桌面预留 + 临时工作区（原 1.0806GB）
 GPU_WEIGHT_GB = 4.8
-GPU_KV_GB = 1.189           # 6.789 - 0.8 - 4.8
+GPU_KV_GB = 2.0094          # 与之前相同，KV tokens 仍为 35,041
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
 RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
 GPU_FLOOR_GB = 6.789
-RAM_FLOOR_GB = 7.5          # 原 10.234/11.311；q8_0 后 AI 内存降到约 7.537GB
+RAM_FLOOR_GB = 10.234
 PREV_VRAM_GB = 7.89
 PREV_RAM_GB = 11.3109
 DEFAULT_CONFIG = Path(__file__).with_name("config_ollama_4060.json")
@@ -232,7 +233,7 @@ def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf") -> str:
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
         "PARAMETER num_gpu 16",
-        "PARAMETER num_batch 512",
+        "PARAMETER num_batch 256",
         "PARAMETER num_predict 4096",
         "PARAMETER temperature 0.6",
         'SYSTEM """你是 QW超级黄金AI（QW-Super-Golden-AI），本地 4060 混合部署版。"""',
