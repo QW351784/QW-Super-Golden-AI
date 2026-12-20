@@ -12,12 +12,13 @@ if str(ROOT) not in sys.path:
 
 from modeling_fusion import FusionConfig, FusionModel  # noqa: E402
 from count_params import count  # noqa: E402
-from vram_budget import compute_budget  # noqa: E402
+from vram_budget import compute_budget, compute_hybrid_budget  # noqa: E402
 
 
 class Test4060Budget(unittest.TestCase):
     def setUp(self):
         self.cfg = FusionConfig.from_json(str(ROOT / "config_4060_8g.json"))
+        self.hybrid_cfg = FusionConfig.from_json(str(ROOT / "config_hybrid_4060_16g.json"))
 
     def test_params_and_layers(self):
         total, active, active_all, parts, stats = count(self.cfg)
@@ -43,6 +44,23 @@ class Test4060Budget(unittest.TestCase):
             model = FusionModel(self.cfg)
         n = sum(p.numel() for p in model.parameters())
         self.assertLess(abs(n - total) / total, 1e-3)
+
+    def test_hybrid_16g_budget(self):
+        total, active, active_all, parts, stats = count(self.hybrid_cfg)
+        self.assertGreater(total, 14.5e9)
+        self.assertLess(total, 15.0e9)
+        self.assertGreater(active, 1.0e9)
+        self.assertLess(active, 1.3e9)
+        self.assertEqual(stats, (7, 14, 7, 26, 2))
+        b = compute_hybrid_budget(self.hybrid_cfg, vram_gb=8.0, ram_gb=16.0,
+                                  reserve_vram_gb=1.5, reserve_ram_gb=6.0, gpu_weight_gb=5.0)
+        self.assertTrue(b["fits_hybrid"])
+        self.assertAlmostEqual(b["gpu_weight_GB"], 5.0, places=2)
+        self.assertGreater(b["ram_weight_GB"], 3.0)
+        self.assertGreaterEqual(b["gpu_free_after_reserve_GB"], 1.4)
+        self.assertGreaterEqual(b["ram_free_after_reserve_GB"], 6.0)
+        self.assertGreaterEqual(b["max_context_expanded_kv"], 32000)
+        self.assertGreaterEqual(b["max_context_compressed_kv"], 128000)
 
 
 if __name__ == "__main__":

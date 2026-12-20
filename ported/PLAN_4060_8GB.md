@@ -1,68 +1,76 @@
-# QW超级黄金AI-Air-4060：RTX 4060 8GB 纯显存定制方案
+# QW超级黄金AI：RTX 4060 8GB + 16GB 内存双方案（纯显存 / 混合）
 
-> 目标硬件：RTX 4060 8GB（Windows 桌面环境，预留 1.5GB 给系统/CUDA/激活）。
-> 目标：**权重和 KV cache 全部放显存，不依赖 CPU/内存专家卸载**。
-> 配置文件：`config_4060_8g.json`。
+> 目标硬件：RTX 4060 8GB 显存 + 16GB 系统内存（Windows 桌面环境）。
+> 一套**纯显存版**（权重/KV 全放显存，不碰内存卸载）；一套**混合版**（权重按显存+内存分层，模型更大、速度慢一些）。
 
-## 1. 规格
+## 1. 两套配置对比
 
-| 项 | 数值 |
-|---|---|
-| 总参数 | **7.77B** |
-| 每 token 激活（纯文本） | **0.89B** |
-| 每 token 激活（含视觉/音频/MTP） | **1.12B** |
-| 层数 | 24 层 = 12 Gated DeltaNet + 6 Mamba-2 + 6 MLA（3:1 线性:全注意力） |
-| FFN | 2 层 Dense + 22 层 MoE |
-| MoE | 120 个路由专家，**top-4** + 1 个共享专家；latent 1024，专家中间维 768 |
-| hidden / heads | hidden 2048；16 查询头；head_dim 128；MLA kv_lora 256 + rope 64 |
-| 稀疏注意力 | DSA indexer top-k 128，4 个索引头；滑窗 128 |
-| Engram | 2 层（第 1、12 层），词表 100,000 × 4 头 × 128 维 |
-| MTP | 2 层（保留投机解码头） |
-| 多模态 | 视觉 ViT 768 宽 / 12 层 / 12 头；音频 512 宽 / 4 层 / 8 头 |
-| 词表 | 256,000（与 10T 主模型一致，方便 logits 蒸馏） |
-| 位置上限 | 1,050,000（配置上限；实际上下文按显存预算取 32K/128K，见下） |
+| 项目 | 纯显存版 Air-4060-Pure | 混合版 Air-4060-Hybrid |
+|---|---|---|
+| 配置文件 | `config_4060_8g.json` | `config_hybrid_4060_16g.json` |
+| 总参数 | **7.77B** | **14.77B** |
+| 每 token 激活（纯文本） | **0.89B** | **1.15B** |
+| 每 token 激活（含视觉/音频/MTP） | **1.12B** | **1.38B** |
+| 层数 | 24 层 = 12 DeltaNet + 6 Mamba-2 + 6 MLA | 28 层 = 14 DeltaNet + 7 Mamba-2 + 7 MLA |
+| FFN | 2 层 Dense + 22 层 MoE | 2 层 Dense + 26 层 MoE |
+| MoE | 120 专家 top-4 + 1 共享 | 160 专家 top-4 + 1 共享 |
+| latent / 专家中间维 | 1024 / 768 | 1024 / 1024 |
+| 词表 / hidden | 256,000 / 2048 | 256,000 / 2048 |
+| Engram | 2 层（1、12），10 万词表 | 2 层（1、14），10 万词表 |
+| MTP / 视觉 / 音频 | 2 层 / ViT 768×12 层 / 音频 512×4 层 | 2 层 / ViT 768×12 层 / 音频 512×4 层 |
+| 4bit 纯权重（0.5 B/参） | 3.88GB | 7.39GB |
+| 4bit 权重 + scale（0.5625 B/参） | **4.37GB** | **8.31GB** |
+| 运行方式 | **全部权重进 8GB 显存** | **显存放 5.00GB + 内存放 3.31GB** |
+| 预留 | 显存预留 1.5GB 给系统/CUDA/激活 | 显存预留 1.5GB；内存预留 6.0GB 给 Windows/应用 |
+| 扣预留后余量 | 显存余 **2.13GB** 给 KV/激活 | 显存余 **1.50GB** + 内存余 **6.69GB** 给 KV/激活 |
+| KV（当前 expanded 口径） | 48.0KB/token | 56.0KB/token |
+| KV（MLA 压缩 latent 口径） | 3.75KB/token | 4.38KB/token |
+| 推荐上下文 | **32K expanded**（16K 最稳）；压缩 KV 可 128K | **32K expanded**；压缩 KV 可 128K |
+| 特点 | 速度快、完全不依赖 CPU 卸载；能力相对混合版小 | 模型更大、能力更接近 33B；部分专家在内存，速度较慢 |
 
-设计原则：保留 QW 的混合层配方（DeltaNet + Mamba-2 + MLA）、DSA 稀疏索引、latent MoE、Engram、MTP 和多模态编码器；把宽度/层数/专家数缩到 8GB 纯显存放得下，而不是把模型做成普通 Dense。
+## 2. 预算核对
 
-## 2. 8GB 显存预算（`python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5`）
-
-| 项 | 数值 |
-|---|---:|
-| 4bit 纯权重（0.5 B/参数） | **3.88GB** |
-| 4bit 权重 + group-64 FP32 scale（按 0.5625 B/参数） | **4.37GB** |
-| 8GB 显存 - 1.5GB 预留 | 可用 6.50GB |
-| 扣权重后给 KV/激活的余量 | **2.13GB** |
-| 当前 `KVCache` 的 expanded KV（FP16） | 48.0KB/token → 最多约 **43,350 tokens** |
-| MLA 压缩 latent KV（FP16） | 3.75KB/token → 最多约 **554,885 tokens** |
-
-结论：
-
-- **默认纯显存建议上下文 32K**（expanded KV 约占 1.5GB，总占用约 4.37 + 1.5 + 1.5 = 7.37GB，给 8GB 留约 0.6GB 波动空间）。
-- 16K 最稳（KV 约 0.75GB）；64K 的 expanded KV 约 3GB，8GB 纯显存放不下。
-- 若推理后端改成 MLA latent 压缩 KV（或 FP8 KV），128K 的 KV 约 0.49GB，可把上下文拉到 128K；1.05M 只作为训练位置上限保留。
-- 换成 10GB 显卡时可用：`python3 vram_budget.py --config config_4060_8g.json --vram 10 --reserve 1.5`。
-
-## 3. 和 33B-A3B、10T 满血版的关系
-
-| 版本 | 总参 | 激活（文本） | 4bit 权重 | 8GB 能否纯显存放权重 |
-|---|---:|---:|---:|---|
-| 10T 满血 | 10028.63B | 877.99B | ≈5TB | 不可能 |
-| Air 33B-A3B | 33.05B | 2.99B | ≈16.5GB | 不能，只能走显存+内存混合卸载 |
-| **Air-4060（本配置）** | **7.77B** | **0.89B** | **≈4.37GB** | **能，纯显存** |
-
-需要明确：**纯显存 8GB 的物理容量决定了它必须比 33B-A3B 小，能力相对 33B 一定会有取舍**。本方案是在“4060 8GB 纯显存”约束下保留最多 QW 结构精华的配置；如果要求相对 33B-A3B 不降能力，只能走 33B 4bit 低成本混合卸载版，代价是速度降到约每秒几 token。
-
-## 4. 训练/蒸馏与部署路线
-
-1. 现在仓库只有架构和配置，**没有 7.77B 权重**；要真正装到 4060，需要先有教师/训练流程再蒸出该配置的权重。
-2. 蒸馏建议：先用 33B-A3B 或现成开源强模型做教师，文本优先（logit KD 温度 2–4 + 隐藏状态对齐，MTP loss 权重 0.1），长上下文按 8K→32K→128K 课程；视觉/音频最后加。
-3. 4bit 导出：NF4/AWQ/GPTQ group size 64，目标文件约 4.3–4.6GB；导出后用 `fp8_validation.py` 同口径做量化前后 cosine/top-1 门禁。
-4. 推理运行时：Ollama/llama.cpp 不识别 QW 的 MLA + DeltaNet + Mamba-2 自定义混合结构，需要仓库自己的 PyTorch 推理代码或后续自写 CUDA/Triton 后端；`modeling_fusion.py` 的 `generate(use_cache=True)` 已支持纯文本 KV cache。
-
-## 5. 复现验证
+### 纯显存版（8GB）
 
 ```bash
 python3 count_params.py config_4060_8g.json
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
+```
+
+- 4bit + scale：4.37GB；8GB - 1.5GB 预留 = 6.50GB；剩余 2.13GB。
+- 32K 上下文 expanded KV 约 1.50GB，总占用约 7.37GB，留约 0.6GB 波动余量。
+- 16GB 系统内存够用：纯显存基本不占内存，只留系统和推理程序。
+
+### 混合版（8GB 显存 + 16GB 内存）
+
+```bash
+python3 count_params.py config_hybrid_4060_16g.json
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 1.5
+```
+
+- 4bit + scale：8.31GB；显存放 5.00GB 权重，内存放 3.31GB 权重。
+- 显存：8.0 - 1.5 预留 - 5.0 权重 = **1.50GB** 余量给 KV/激活；
+- 内存：16.0 - 6.0 预留（Windows/应用）- 3.31 权重 = **6.69GB** 余量给 KV/激活；
+- 32K expanded KV 约 1.75GB，显存余量 + 内存余量合计约 8.19GB，足够放权重、KV 和激活。
+- 明确结论：**当前 33B-A3B（4bit 含 scale 约 18.6GB）在 16GB 内存 + 8GB 显存下放不稳**，所以混合版选 14.77B 作为 16GB 内存下的上限档；以后加到 32GB 内存再上 33B 混合版。
+
+## 3. 能力取舍
+
+- 纯显存版 7.77B / 0.89B 激活：8GB 纯显存能直接放下，速度最快；能力相对 14.77B 混合版和 33B 原型会低。
+- 混合版 14.77B / 1.15B 激活：体积约为 33B-A3B 的 45%，4bit 文件减半，保留 28 层混合注意力、160 专家 top-4、Engram、MTP、多模态；部分专家放内存，速度比纯显存版慢，但比 33B 混合版压力小得多。
+- 没有“8GB 纯显存且相对 33B 不降能力”的物理方案；想完全不降只能回到 33B 4bit 混合卸载，但那需要 32GB 内存起步。
+
+## 4. 训练/蒸馏与部署路线
+
+1. 当前仓库只有架构和配置，**没有这两套配置的训练权重**；需先用 33B-A3B 或现成开源教师蒸馏出权重，再导出 4bit（NF4/AWQ/GPTQ group 64）。
+2. 蒸馏顺序：文本优先（logits KD + 隐藏状态对齐，MTP loss 0.1）→ 长上下文课程（8K→32K→128K）→ 视觉/音频。
+3. 推理运行时：Ollama/llama.cpp 不识别 QW 自定义混合结构（MLA + DeltaNet + Mamba-2），需要仓库 `modeling_fusion.py` 的 PyTorch 推理或后续自写 CUDA/Triton 后端；混合版还需支持把部分路由专家放内存、热点专家/主干放显存。
+4. 导出 4bit 后用 `ported/adapters/fp8_validation.py` 同口径做量化门禁（cosine ≥0.999、top-1 ≥0.99 再晋级）。
+
+## 5. 复现验证
+
+```bash
 python3 ported/tests/test_4060_budget.py
+python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 1.5
 ```
