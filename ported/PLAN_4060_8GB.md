@@ -54,32 +54,32 @@ python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --
 - 32K expanded KV 约 1.75GB，显存余量 + 内存余量合计约 8.19GB，足够放权重、KV 和激活。
 - 明确结论：**当前 33B-A3B（4bit 含 scale 约 18.6GB）在 16GB 内存 + 8GB 显存下放不稳**，所以混合版选 14.77B 作为 16GB 内存下的上限档；以后加到 32GB 内存再上 33B 混合版。
 
-## 3. 显存占用目标：不低于 6.78GB（约 6.78–7.5GB，仍 ≤8GB）
+## 3. 双下限目标：显存 ≥6.78GB，混合版 AI 自身内存 ≥8GB
 
-按最新要求：**不是压到 6GB，而是把 RTX 4060 的显存占用提升到不低于 6.78GB**，同时不超过 8GB。核显负责桌面显示，4060 只跑推理；4060 侧预留 0.8GB 给 CUDA 上下文/激活。
+按最新要求：**RTX 4060 显存占用不低于 6.78GB 且不超过 8GB；混合版的 AI 自身内存占用（不含系统/其他软件）不低于 8GB**。核显负责桌面显示，4060 只跑推理；4060 侧预留 0.8GB 给 CUDA 上下文/激活。
 
 ```bash
-# 纯显存版：建议 36K 上下文，4060 总占用约 6.98GB（32K 约 6.78GB 为下限）
+# 纯显存版：36K 上下文，4060 总占用约 6.98GB
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 0.8
 
-# 混合版：24K 上下文时 4060 总占用约 7.01GB；32K 时约 7.48GB
-python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --reserve 0.8 --gpu-weight 4.8 --ram 16 --reserve-ram 6.0
+# 混合版：128K 上下文分层 KV（GPU 2.0GB KV + 内存 5.52GB KV），显存≥6.78GB 且 AI 内存≥8GB
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 0.8 --reserve-ram 0 --gpu-weight 4.8 --context 131072 --gpu-kv 2.0 --min-gpu 6.78 --min-ram-ai 8.0
 ```
 
-| 项目 | 纯显存版（≥6.78GB 方案） | 混合版（≥6.78GB 方案） |
+| 项目 | 纯显存版（显存 ≥6.78GB） | 混合版（显存 ≥6.78GB + AI 内存 ≥8GB） |
 |---|---|---|
 | 4bit 权重 | 4.37GB 全在显存 | 8.31GB：显存放 **4.80GB**，内存放 **3.51GB** |
 | 4060 显存预留 | 0.8GB | 0.8GB |
-| 上下文（expanded KV） | 建议 **36K**（KV ≈1.81GB）；最低 32K（≈1.61GB，约 6.78GB） | 建议 **24K**（KV ≈1.41GB）；可选 32K（≈1.88GB） |
-| 4060 显存总占用 | 4.37 + 0.8 + 1.81 ≈ **6.98GB** | 4.80 + 0.8 + 1.41 ≈ **7.01GB**（32K 时≈7.48GB） |
-| 距 8GB 余量 | ≈1.02GB | ≈0.99GB（32K 时≈0.52GB） |
-| 内存占用/余量 | 0；16GB 内存留给系统和缓存 | 权重 3.51GB + 系统/激活预留 6.0GB = 9.51GB，余 **6.49GB** |
-| MLA 压缩 KV 上限 | 约 268K tokens | 约 1.58M tokens |
+| 上下文（expanded KV） | **36K**（KV ≈1.81GB，全在显存） | **128K**：GPU 放 **34,877 tokens / 2.00GB**，内存放 **96,195 tokens / 5.52GB** |
+| 4060 显存总占用 | 4.37 + 0.8 + 1.81 ≈ **6.98GB** | 4.80 + 0.8 + 2.00 = **7.60GB**（距 8GB 余 0.40GB） |
+| AI 自身内存占用 | 0（纯显存版不把权重/KV 放内存） | 权重 3.51 + KV 5.52 = **9.03GB**（另加推理激活约 0.2–0.5GB，合计约 9.2–9.5GB） |
+| 是否满足双下限 | 显存满足；内存 0 | **显存 7.60GB ≥6.78GB；AI 内存 9.03GB ≥8GB**；二者都不超过物理上限 |
 
 说明：
+- 之前混合版 24K 上下文时 AI 内存只有 3.51GB 权重（加激活约 3.7–4GB），不满足“不低于 8GB”；现在改为 **128K 上下文 + KV 分层**，把 5.52GB KV 放内存，AI 内存达到 **9.03GB**，同时显存 7.60GB 仍落在 6.78–8GB 区间。上下文从 24K 升到 128K，能力不降反升。
 - 核显负责显示不会占 4060 的 8GB 显存；运行时在 Windows「设置 → 系统 → 显示 → 图形」里把 Python/推理程序设为**高性能 NVIDIA GPU**，或在 NVIDIA 控制面板指定独显运行。
-- 如果你说的是 **BIOS/核显共享内存**：设 **1–2GB** 就够（只负责桌面/显示输出），不要设 6–7GB，否则 16GB 内存会被核显挤掉太多。
-- 32K 纯显存刚好约 6.78GB，属于贴线；要满足“不低于 6.78GB”更稳的是 **36K ≈6.98GB**。混合版 24K ≈7.01GB、32K ≈7.48GB，都不超过 8GB。
+- 如果你指的是 **BIOS/核显共享内存**：设 **1–2GB** 即可，不要设 6–7GB。
+- 当前 `modeling_fusion.KVCache` 还没有实现 KV 的显存/内存分层卸载；上表是预算分配方案，推理后端需支持把约 96,195 tokens 的 KV 放内存。
 
 ## 4. 能力取舍
 
@@ -102,4 +102,5 @@ python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 1.5
 python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 1.5
 python3 vram_budget.py --config config_4060_8g.json --vram 8 --reserve 0.8
 python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --reserve 0.8 --gpu-weight 4.8 --ram 16 --reserve-ram 6.0
+python3 vram_budget.py --config config_hybrid_4060_16g.json --vram 8 --ram 16 --reserve 0.8 --reserve-ram 0 --gpu-weight 4.8 --context 131072 --gpu-kv 2.0 --min-gpu 6.78 --min-ram-ai 8.0
 ```

@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 from modeling_fusion import FusionConfig, FusionModel  # noqa: E402
 from count_params import count  # noqa: E402
-from vram_budget import compute_budget, compute_hybrid_budget  # noqa: E402
+from vram_budget import compute_budget, compute_hybrid_budget, plan_hybrid_context  # noqa: E402
 
 
 class Test4060Budget(unittest.TestCase):
@@ -54,6 +54,19 @@ class Test4060Budget(unittest.TestCase):
         self.assertGreaterEqual(hybrid_24k, 6.78)
         self.assertLessEqual(hybrid_24k, 8.0)
         self.assertLessEqual(hybrid_32k, 8.0)
+
+    def test_hybrid_ram_ai_floor_8gb(self):
+        """混合版：128K 上下文分层 KV，显存≥6.78GB 且 AI 自身内存≥8GB。"""
+        s = plan_hybrid_context(self.hybrid_cfg, 131072, vram_gb=8.0, reserve_vram_gb=0.8,
+                                gpu_weight_gb=4.8, gpu_kv_gb=2.0, min_gpu_gb=6.78,
+                                min_ram_ai_gb=8.0)
+        self.assertTrue(s["fits_vram"])
+        self.assertTrue(s["meets_gpu_floor"])
+        self.assertTrue(s["meets_ram_ai_floor"])
+        self.assertGreaterEqual(s["gpu_total_GB"], 6.78)
+        self.assertLessEqual(s["gpu_total_GB"], 8.0)
+        self.assertGreaterEqual(s["ram_ai_total_GB"], 8.0)
+        self.assertEqual(s["gpu_kv_tokens"] + s["ram_kv_tokens"], 131072)
 
     def test_model_builds_on_meta(self):
         total, _, _, _, _ = count(self.cfg)
