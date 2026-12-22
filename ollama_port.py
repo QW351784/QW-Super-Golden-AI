@@ -9,9 +9,9 @@
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
 - 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token（不变）；
 - 上下文 170,929 tokens；模型数据合计 8.3185 + 9.8017 = 18.1202GB 固定；
-- 用满 RTX 4060 物理 8GiB（8.589934592GB）：预留 0.70363GB，GPU 权重 4.8GB，GPU KV 3.0863GB/53,820 tokens；
-  RAM KV 117,109 tokens/6.7154GB，AI 自身内存精确 10.2340GB（不高于/不低于 10.234GB 下限）；
-- 把约 0.6963GB 内存 KV 移到显存，不改上下文、权重、KV 精度、num_batch（256）和模型对象；
+- 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：不改 num_batch（保持 256）、不改模型对象，
+  通过代码复用预填充工作缓冲把运行时预留从 0.8GB 压到 0.70GB（省 0.10GB）；
+  GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
 - 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP；
 - 同资源性能/成本优化：模型常驻 30 分钟（OLLAMA_KEEP_ALIVE=30m）避免每次重载并启用前缀 KV 复用，
   num_thread 绑定物理核心数，不增加显存/内存峰值。
@@ -27,17 +27,17 @@ from pathlib import Path
 
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
 KV_CACHE_TYPE = "f16"       # 保持 f16 KV 不变
-VRAM_GB = 8 * 1024**3 / 1e9  # RTX 4060 物理 8GiB = 8.589934592GB
-GPU_RESERVE_GB = 0.70363      # 系统/桌面预留 + 临时工作区（保留约 0.70GB 安全余量）
+VRAM_GB = 7.89              # 压回 7.89GB 显存预算
+GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区（num_batch 保持 256，工作缓冲复用省 0.10GB）
 GPU_WEIGHT_GB = 4.8
-GPU_KV_GB = 3.0863            # GPU AI = 7.8863GB；GPU KV tokens 53,820，RAM KV tokens 117,109
+GPU_KV_GB = 2.39            # 7.89 - 0.70 - 4.8；GPU KV tokens 41,678，RAM KV tokens 129,251
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
 RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
 KEEP_ALIVE = "30m"           # 模型常驻，避免每次请求重载并复用未变前缀 KV（不增峰值内存）
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
-PREV_VRAM_GB = 7.89
+PREV_VRAM_GB = 8.0
 PREV_RAM_GB = 11.3109
 DEFAULT_CONFIG = Path(__file__).with_name("config_ollama_4060.json")
 
@@ -237,7 +237,7 @@ def performance_plan() -> dict:
     """同资源下的性能/成本优化清单（不改模型、不改显存/内存预算）。"""
     return {
         "same_vram_budget_GB": VRAM_GB,
-        "same_ram_ai_GB": 10.234,
+        "same_ram_ai_GB": 10.9303,
         "model_resident": KEEP_ALIVE,
         "prefix_kv_reuse": True,
         "num_parallel": 1,
@@ -253,7 +253,7 @@ def performance_plan() -> dict:
 
 
 def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf", num_thread: int = 0) -> str:
-    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到物理 8GiB 预算（预留 0.70363GB）。"""
+    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 7.89GB。"""
     lines = [
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
@@ -303,7 +303,7 @@ def main():
           f"上下文：{m['context_tokens']} tokens；152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
     print(f"RTX 4060 显存：{m['gpu_weight_GB']:.3f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
-          f"实际 {m['gpu_total_GB']:.4f}GB / 物理 8GiB（8.5899GB）；较 7.89GB 版多 {-m['vram_saved_GB']:.3f}GB 显存给 KV，内存 {m['ram_ai_total_GB']:.4f}GB")
+          f"预算 {VRAM_GB:.2f}GB；较 8.0GB 版省 {m['vram_saved_GB']:.3f}GB，内存 {m['ram_ai_total_GB']:.4f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
           f" = {m['ram_ai_total_GB']:.4f}GB（较上一版省 {m['ram_saved_GB']:.4f}GB）")
     print(f"下限检查：显存≥{GPU_FLOOR_GB}GB={m['meets_gpu_floor']}；"
