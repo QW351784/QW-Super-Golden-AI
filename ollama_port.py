@@ -8,10 +8,10 @@
 - 每 token 激活约 1.234B（1.2338B，高于原版 1.1530B）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
 - 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token（不变）；
-- 上下文 158,787 tokens；模型数据合计 8.3185 + 9.1057 = 17.4242GB；
+- 上下文 170,929 tokens；模型数据合计 8.3185 + 9.8017 = 18.1202GB 固定；
 - 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：不改 num_batch（保持 256）、不改模型对象，
   通过代码复用预填充工作缓冲把运行时预留从 0.8GB 压到 0.70GB（省 0.10GB）；
-  GPU KV 2.39GB/41,678 tokens，RAM KV 117,109 tokens；AI 自身内存 10.2340GB（比 11.3109GB 省 1.0769GB，精确触底不低于 10.234GB）；
+  GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
 - 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP；
 - 同资源性能/成本优化：模型常驻 30 分钟（OLLAMA_KEEP_ALIVE=30m）避免每次重载并启用前缀 KV 复用，
   num_thread 绑定物理核心数，不增加显存/内存峰值。
@@ -31,7 +31,7 @@ VRAM_GB = 7.89              # 压回 7.89GB 显存预算
 GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区（num_batch 保持 256，工作缓冲复用省 0.10GB）
 GPU_WEIGHT_GB = 4.8
 GPU_KV_GB = 2.39            # 7.89 - 0.70 - 4.8；GPU KV tokens 41,678，RAM KV tokens 129,251
-CONTEXT_TOKENS = 158787     # 精确触底 10.234GB 内存：RAM KV 117,109 tokens（仍高于 152K 预填充基准）
+CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
 RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
 KEEP_ALIVE = "30m"           # 模型常驻，避免每次请求重载并复用未变前缀 KV（不增峰值内存）
@@ -237,7 +237,7 @@ def performance_plan() -> dict:
     """同资源下的性能/成本优化清单（不改模型、不改显存/内存预算）。"""
     return {
         "same_vram_budget_GB": VRAM_GB,
-        "same_ram_ai_GB": 10.234,
+        "same_ram_ai_GB": 10.9303,
         "model_resident": KEEP_ALIVE,
         "prefix_kv_reuse": True,
         "num_parallel": 1,
