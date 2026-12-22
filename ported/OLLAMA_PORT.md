@@ -65,10 +65,33 @@ ollama run qw-hybrid-4060-ollama
 
 - 显存预算 **7.89GB**；`ollama ps` 超过就调小 `num_gpu`。
 - AI 自身内存规划约 **10.9303GB**。
-- 环境变量：`OLLAMA_MODELS=D:\ollama-models`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=f16`、`OLLAMA_CONTEXT_LENGTH=170929`、`OLLAMA_NUM_PARALLEL=1`、`OLLAMA_MAX_LOADED_MODELS=1`。
+- 环境变量：`OLLAMA_MODELS=D:\ollama-models`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=f16`、`OLLAMA_CONTEXT_LENGTH=170929`、`OLLAMA_NUM_PARALLEL=1`、`OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_KEEP_ALIVE=30m`。
+- `num_thread` 自动设为 CPU 物理核心数（不增加内存）；`num_batch` 保持 256。
 
 ## 5. 结论
 
 - 模型规格与功能全部不变：**14.789B 总参 / 1.234B 激活 / 8.319GB 4bit 权重 / f16 KV 56KB / 170,929 上下文 / 152K 预填充 1039.2 TFLOP**。
 - 显存压回 **7.89GB**，AI 内存 **10.9303GB**，仍保持 10.9xGB，比 11.3109GB 省 0.3806GB。
 - 这是不动 KV/权重/上下文时的内存下限；再降必须改 KV、上下文、权重精度或 SSD 分页。
+
+## 6. 同资源性能与推理成本优化（不增显存/内存）
+
+不改权重、KV、上下文和预填充算力，只在同样的 **7.89GB 显存 + 10.9303GB AI 内存**内做运行时优化：
+
+| 优化 | 做法 | 作用 | 是否增加峰值资源 |
+|---|---|---|---:|
+| 模型常驻 | `OLLAMA_KEEP_ALIVE=30m`（原 0 会每次请求后卸载） | 30 分钟内不重复加载 8.3GB 权重，重复请求直接复用内存中的模型 | 否（沿用已分配空间） |
+| 前缀 KV 复用 | 模型常驻 + 固定 `SYSTEM` 前缀 | 相同系统提示/工具定义/对话前缀不再重算，降低预填充时间 | 否（复用现有 KV） |
+| 物理核心绑定 | `num_thread=CPU 物理核心数` | CPU 侧 3.52GB 权重与 RAM KV 避免超线程争抢，稳定 decode 速度 | 否 |
+| 单并发、FlashAttention | `OLLAMA_NUM_PARALLEL=1`、`OLLAMA_FLASH_ATTENTION=1` | 不复制 KV cache，减少注意力临时缓冲 | 否 |
+| 性能/成本基准 | `bench_ollama_windows.ps1` | 实测冷加载、暖 decode tok/s、每 1K 输出 token 秒数、重复前缀加速比 | 否 |
+
+跑分命令（Windows，先完成部署并启动 Ollama）：
+
+```powershell
+.\bench_ollama_windows.ps1 -ModelName qw-hybrid-4060-ollama
+```
+
+输出 `ollama_perf_report.json`，核心看三项：`warm_decode.decode_tok_s`（越高越好）、`warm_decode.sec_per_1k_output`（越低成本越低）、`prefix_prefill_speedup`（重复前缀复用收益）。
+
+> 说明：模型结构、170,929 上下文与 f16 KV 均未变；这里降低的是“重复加载 + 重复前缀重算 + 线程争抢”的推理成本，而不是改模型数据。真正冷启动的首次加载时间不可避免。

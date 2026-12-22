@@ -30,6 +30,15 @@ $env:OLLAMA_CONTEXT_LENGTH = "170929"
 $env:OLLAMA_NUM_PARALLEL = "1"
 [Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", "1", "User")
 $env:OLLAMA_MAX_LOADED_MODELS = "1"
+[Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "30m", "User")
+$env:OLLAMA_KEEP_ALIVE = "30m"
+
+$physicalCores = 0
+try {
+  $physicalCores = [int](Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum
+} catch {}
+if ($physicalCores -le 0) { $physicalCores = [int][Environment]::ProcessorCount }
+Write-Host "CPU 物理核心数：$physicalCores（num_thread=$physicalCores，不增加内存）"
 
 Write-Host "模型目录：$ModelsDir"
 Write-Host "建议：重启 Ollama 托盘程序后再执行 ollama create/run，环境变量才会全部生效。"
@@ -41,13 +50,14 @@ if ($SkipCreate) {
 
 $modelfile = Join-Path (Get-Location) "Modelfile.ollama"
 if (Test-Path -LiteralPath ".\ollama_port.py") {
-  python .\ollama_port.py --config .\config_ollama_4060.json --write-modelfile $modelfile
+  python .\ollama_port.py --config .\config_ollama_4060.json --num-threads $physicalCores --write-modelfile $modelfile
 } else {
   @"
 FROM ./$Gguf
 PARAMETER num_ctx 170929
 PARAMETER num_gpu 16
 PARAMETER num_batch 256
+PARAMETER num_thread $physicalCores
 PARAMETER num_predict 4096
 PARAMETER temperature 0.6
 "@ | Set-Content -Encoding UTF8 $modelfile
@@ -55,4 +65,5 @@ PARAMETER temperature 0.6
 
 ollama create $ModelName -f $modelfile
 Write-Host "创建完成。先看占用：ollama ps；再运行：ollama run $ModelName"
-Write-Host "目标显存预算 8.0GB；高于 8.0GB 就调小 num_gpu。"
+Write-Host "目标显存预算 7.89GB；高于 7.89GB 就调小 num_gpu。"
+Write-Host "测性能/单 token 成本：.\bench_ollama_windows.ps1 -ModelName $ModelName"

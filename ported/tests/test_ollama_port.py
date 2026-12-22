@@ -80,7 +80,18 @@ class TestOllamaPort(unittest.TestCase):
         self.assertEqual(meta["qwen3next.ssm.inner_size"], 4096)
         mf = ollama_port.modelfile(self.cfg)
         self.assertIn("PARAMETER num_ctx 170929", mf)
+        self.assertIn("PARAMETER num_batch 256", mf)
         self.assertIn("FROM ./qw-hybrid-4060-ollama.gguf", mf)
+        self.assertIn("PARAMETER num_thread 6", ollama_port.modelfile(self.cfg, num_thread=6))
+        env = ollama_port.runtime_env()
+        self.assertEqual(env["OLLAMA_KEEP_ALIVE"], "30m")
+        self.assertEqual(env["OLLAMA_NUM_PARALLEL"], "1")
+        self.assertEqual(env["OLLAMA_FLASH_ATTENTION"], "1")
+        perf = ollama_port.performance_plan()
+        self.assertEqual(perf["same_vram_budget_GB"], 7.89)
+        self.assertEqual(perf["same_ram_ai_GB"], 10.9303)
+        self.assertTrue(perf["prefix_kv_reuse"])
+        self.assertFalse(perf["reload_each_request"])
 
 
 if __name__ == "__main__":

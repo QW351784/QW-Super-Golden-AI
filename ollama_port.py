@@ -12,7 +12,9 @@
 - 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：不改 num_batch（保持 256）、不改模型对象，
   通过代码复用预填充工作缓冲把运行时预留从 0.8GB 压到 0.70GB（省 0.10GB）；
   GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
-- 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP。
+- 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP；
+- 同资源性能/成本优化：模型常驻 30 分钟（OLLAMA_KEEP_ALIVE=30m）避免每次重载并启用前缀 KV 复用，
+  num_thread 绑定物理核心数，不增加显存/内存峰值。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -32,6 +34,7 @@ GPU_KV_GB = 2.39            # 7.89 - 0.70 - 4.8；GPU KV tokens 41,678，RAM KV 
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
 RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
+KEEP_ALIVE = "30m"           # 模型常驻，避免每次请求重载并复用未变前缀 KV（不增峰值内存）
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
 PREV_VRAM_GB = 8.0
@@ -224,21 +227,39 @@ def runtime_env() -> dict:
         "OLLAMA_CONTEXT_LENGTH": str(CONTEXT_TOKENS),
         "OLLAMA_NUM_PARALLEL": "1",
         "OLLAMA_MAX_LOADED_MODELS": "1",
-        "OLLAMA_KEEP_ALIVE": "0",
+        "OLLAMA_KEEP_ALIVE": KEEP_ALIVE,
     }
 
 
-def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf") -> str:
-    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 6.789GB 左右。"""
-    return "\n".join([
+def performance_plan() -> dict:
+    """同资源下的性能/成本优化清单（不改模型、不改显存/内存预算）。"""
+    return {
+        "same_vram_budget_GB": VRAM_GB,
+        "same_ram_ai_GB": 10.9303,
+        "model_resident": KEEP_ALIVE,
+        "prefix_kv_reuse": True,
+        "num_parallel": 1,
+        "flash_attention": True,
+        "num_batch": 256,
+        "thread_policy": "physical_cores",
+        "reload_each_request": False,
+    }
+
+
+def modelfile(cfg: dict, gguf_name: str = "qw-hybrid-4060-ollama.gguf", num_thread: int = 0) -> str:
+    """Ollama Modelfile；num_gpu 为起始值，需按 ollama ps 实测调到显存预算 7.89GB。"""
+    lines = [
         f"FROM ./{gguf_name}",
         f"PARAMETER num_ctx {CONTEXT_TOKENS}",
         "PARAMETER num_gpu 16",
         "PARAMETER num_batch 256",
         "PARAMETER num_predict 4096",
         "PARAMETER temperature 0.6",
-        'SYSTEM """你是 QW超级黄金AI（QW-Super-Golden-AI），本地 4060 混合部署版。"""',
-    ])
+    ]
+    if num_thread > 0:
+        lines.append(f"PARAMETER num_thread {num_thread}")
+    lines.append('SYSTEM """你是 QW超级黄金AI（QW-Super-Golden-AI），本地 4060 混合部署版。"""')
+    return "\n".join(lines)
 
 
 def report(cfg: dict) -> dict:
@@ -248,6 +269,7 @@ def report(cfg: dict) -> dict:
         "memory": memory_plan(cfg),
         "prefill_152k": prefill_flops_estimate(cfg, PREFILL_REF_TOKENS),
         "runtime_env": runtime_env(),
+        "performance": performance_plan(),
         "gguf_metadata": gguf_metadata(cfg),
     }
 
@@ -257,11 +279,12 @@ def main():
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-modelfile", default="", help="写出 Modelfile 路径")
+    ap.add_argument("--num-threads", type=int, default=0, help="绑定 CPU 物理核心数；0 表示交给 Ollama 自动")
     args = ap.parse_args()
     cfg = load_config(args.config)
     r = report(cfg)
     if args.write_modelfile:
-        Path(args.write_modelfile).write_text(modelfile(cfg), encoding="utf-8")
+        Path(args.write_modelfile).write_text(modelfile(cfg, num_thread=args.num_threads), encoding="utf-8")
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
         return
