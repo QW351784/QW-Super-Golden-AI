@@ -73,7 +73,7 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config_33b.json` | 33B 原型配置（用于小规模验证） |
 | `config_4060_8g.json` | **RTX 4060 8GB 纯显存版**：7.77B 总参 / 0.89B 激活，4bit 约 4.37GB |
 | `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.789GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10.234GB（3.509GB 权重 + 6.725GB KV = 10.234GB，152,152 tokens 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
-| `config_ollama_4060.json` | **Ollama Qwen3-Next 混合结构版（全指标追平/超越，f16 KV 不变，显存压回7.89GB、内存10.9303GB）**：`qwen3next`（21 层 Gated DeltaNet + 7 层 Gated Attention，MoE 269 专家 top-6），14.789B 总参 / 1.234B 激活 / 4bit 8.319GB / f16 KV 56KB per token；显存预算 7.89GB、AI 内存 10.9303GB、上下文 170,929 tokens；152K 预填充约 1039 TFLOP；新增 `OLLAMA_KEEP_ALIVE=30m` 常驻+前缀 KV 复用、`OLLAMA_GPU_OVERHEAD=700000000` 显存硬边界、禁用集显、物理核心绑定、`bench_ollama_windows.ps1` 基准与 `tune_ollama_windows.ps1` 同预算层分配调优（详见 `ported/OLLAMA_PORT.md`） |
+| `config_ollama_4060.json` | **Ollama Qwen3-Next 混合结构版（全指标追平/超越；GPU q8_0 KV / RAM f16 混合；显存7.89GB不增、内存10.2340GB）**：`qwen3next`（21 层 Gated DeltaNet + 7 层 Gated Attention，MoE 269 专家 top-6），14.789B 总参 / 1.234B 激活 / 4bit 8.319GB / 上下文 170,929 tokens；显存预算 7.89GB：4.8GB 权重 + 0.70GB 预留 + 1.6396GB GPU KV（53,820 tokens）；RAM KV 117,109 tokens/6.7154GB，AI 内存 10.2340GB；152K 预填充约 1039 TFLOP；`OLLAMA_GPU_KV_CACHE_TYPE=q8_0`、常驻/前缀复用、禁用集显、基准与层分配调优（详见 `ported/OLLAMA_PORT.md`） |
 | `ollama_port.py` | Ollama 标准结构参数、KV、显存/内存预算与 GGUF metadata / Modelfile 生成 |
 | `deploy_ollama_windows.ps1` | 本地 Windows 一键设置 Ollama 环境并创建模型（需先准备标准 GGUF 权重） |
 | `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |

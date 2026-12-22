@@ -36,6 +36,8 @@ $env:OLLAMA_KEEP_ALIVE = "30m"
 $env:OLLAMA_GPU_OVERHEAD = "700000000"
 [Environment]::SetEnvironmentVariable("OLLAMA_IGPU_ENABLE", "0", "User")
 $env:OLLAMA_IGPU_ENABLE = "0"
+[Environment]::SetEnvironmentVariable("OLLAMA_GPU_KV_CACHE_TYPE", "q8_0", "User")
+$env:OLLAMA_GPU_KV_CACHE_TYPE = "q8_0"
 
 $physicalCores = 0
 try {
@@ -69,7 +71,7 @@ PARAMETER temperature 0.6
 
 ollama create $ModelName -f $modelfile
 Write-Host "创建完成。先看占用：ollama ps；再运行：ollama run $ModelName"
-Write-Host "目标显存预算 7.89GB；高于 7.89GB 就调小 num_gpu。"
+Write-Host "显存预算 7.89GB 不增加；GPU 占用目标 7.14GB（GPU KV q8_0、RAM KV f16 需混合 KV 补丁）。高于 7.89GB 就调小 num_gpu。"
 Write-Host "预热固定前缀+模型常驻：由部署后的首请求自动完成（keep_alive=30m）。"
 Write-Host "测性能/单 token 成本：.\bench_ollama_windows.ps1 -ModelName $ModelName"
 Write-Host "同预算自动调 num_gpu：.\tune_ollama_windows.ps1 -ModelName $ModelName"

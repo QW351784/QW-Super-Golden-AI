@@ -2,8 +2,8 @@ param(
   [string]$ModelName = "qw-hybrid-4060-ollama",
   [string]$BaseUrl = "http://127.0.0.1:11434",
   [int[]]$Candidates = @(12, 14, 16, 18, 20, 22, 24, 26),
-  [double]$MinGpuDeltaGB = 7.14,
-  [double]$MaxGpuDeltaGB = 7.89,
+  [double]$MinGpuDeltaGB = 6.35,
+  [double]$MaxGpuDeltaGB = 6.50,
   [int]$DecodeTokens = 24,
   [string]$OutFile = "ollama_tune_report.json"
 )
@@ -98,6 +98,6 @@ if ($null -ne $best) {
   Write-Host ("Best num_gpu={0}: {1} tok/s, GPU delta {2}GB" -f $best.num_gpu, $best.decode_tok_s, $best.gpu_delta_GB)
   Write-Host ("Apply: change 'PARAMETER num_gpu {0}' in Modelfile, rerun ollama create {1} -f Modelfile.ollama" -f $best.num_gpu, $ModelName)
 } else {
-  Write-Host "No candidate fit the 7.14..7.89GB GPU delta window. Check baseline apps using VRAM and rerun."
+  Write-Host "No candidate fit the 6.35..6.50GB GPU delta window. Check baseline apps using VRAM and rerun."
 }
 Write-Host ("Report written: {0}" -f (Resolve-Path $OutFile))

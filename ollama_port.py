@@ -8,13 +8,14 @@
 - 每 token 激活约 1.234B（1.2338B，高于原版 1.1530B）；
 - 4bit 权重（含 scale，0.5625 B/参数）约 8.319GB；
 - 7 个全注意力层、每层 8 个 KV 头 × head_dim 256 → f16 KV 56KB/token（不变）；
-- 上下文 170,929 tokens；模型数据合计 8.3185 + 9.8017 = 18.1202GB 固定；
-- 显存预算压回 7.89GB，同时把内存保持在 10.9xGB：不改 num_batch（保持 256）、不改模型对象，
-  通过代码复用预填充工作缓冲把运行时预留从 0.8GB 压到 0.70GB（省 0.10GB）；
-  GPU KV 2.39GB/41,678 tokens，RAM KV 129,251 tokens；AI 自身内存 10.9303GB（比 11.3109GB 省 0.3806GB）；
+- 上下文 170,929 tokens 不变；
+- 显存不增加（总预算仍 7.89GB）：GPU KV 改用 q8_0（30,464B/token）优化显存占用，
+  GPU KV 1.6396GB / 53,820 tokens；CPU RAM KV 保持 f16（56KB/token）/ 117,109 tokens = 6.7154GB；
+  GPU 总占用降到 7.1396GB（比 7.89GB 少 0.7504GB），AI 自身内存降到 10.2340GB；
+- 不改权重、上下文、num_batch（256）、模型对象；只把更多 KV 放到 GPU 并用 GPU q8_0 压低显存占用；
 - 152K 预填充约 1039.2 TFLOP，高于 1023 目标与原混合版约 1015 TFLOP；
-- 同资源性能/成本优化：模型常驻 30 分钟（OLLAMA_KEEP_ALIVE=30m）避免每次重载并启用前缀 KV 复用，
-  num_thread 绑定物理核心数，不增加显存/内存峰值。
+- 注意：GPU q8_0 / RAM f16 混合 KV 需要支持按设备设置 KV 精度的运行时补丁；Ollama 原生
+  OLLAMA_KV_CACHE_TYPE 是全局开关，不能直接选混合模式。
 
 注意：本模块负责结构、预算和 Ollama 运行时配置；真正推理仍需要标准结构的 GGUF 权重。
 """
@@ -26,18 +27,20 @@ import json
 from pathlib import Path
 
 WEIGHT_BYTES_PER_PARAM = 0.5625   # 4bit 权重 + group64 FP32 scale
-KV_CACHE_TYPE = "f16"       # 保持 f16 KV 不变
-VRAM_GB = 7.89              # 压回 7.89GB 显存预算
-GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区（num_batch 保持 256，工作缓冲复用省 0.10GB）
+KV_CACHE_TYPE = "f16"       # RAM 侧保持 f16 KV
+GPU_KV_CACHE_TYPE = "q8_0"  # GPU 侧 q8_0，优化 GPU 占用后把更多 KV 放进显存
+RAM_KV_CACHE_TYPE = "f16"
+VRAM_GB = 7.89              # 显存预算不增加，仍为 7.89GB
+GPU_RESERVE_GB = 0.70       # 系统/桌面预留 + 临时工作区
 GPU_WEIGHT_GB = 4.8
-GPU_KV_GB = 2.39            # 7.89 - 0.70 - 4.8；GPU KV tokens 41,678，RAM KV tokens 129,251
+GPU_KV_GB = 1.63957248      # 53,820 tokens × 30,464B；GPU 总占用 7.1396GB（反而比 7.89GB 低 0.7504GB）
 CONTEXT_TOKENS = 170929     # 原 153,490 + 额外 1GB 内存对应的 17,439 tokens
 RAM_EXTRA_GB = 1.0
 PREFILL_REF_TOKENS = 152152
 KEEP_ALIVE = "30m"           # 模型常驻，避免每次请求重载并复用未变前缀 KV（不增峰值内存）
 GPU_FLOOR_GB = 6.789
 RAM_FLOOR_GB = 10.234
-PREV_VRAM_GB = 8.0
+PREV_VRAM_GB = 7.89
 PREV_RAM_GB = 11.3109
 DEFAULT_CONFIG = Path(__file__).with_name("config_ollama_4060.json")
 
@@ -143,27 +146,35 @@ def prefill_flops_estimate(cfg: dict, context_tokens: int = CONTEXT_TOKENS) -> d
 def memory_plan(cfg: dict, context_tokens: int = CONTEXT_TOKENS,
                 vram_gb: float = VRAM_GB, reserve_vram_gb: float = GPU_RESERVE_GB,
                 gpu_weight_gb: float = GPU_WEIGHT_GB, gpu_kv_gb: float = GPU_KV_GB,
-                weight_bytes_per_param: float = WEIGHT_BYTES_PER_PARAM) -> dict:
+                weight_bytes_per_param: float = WEIGHT_BYTES_PER_PARAM,
+                gpu_kv_type: str = GPU_KV_CACHE_TYPE,
+                ram_kv_type: str = RAM_KV_CACHE_TYPE) -> dict:
     cnt = count_standard(cfg)
     total = cnt["total_params"]
     weight_gb = total * weight_bytes_per_param / 1e9
     gpu_w = min(gpu_weight_gb, weight_gb)
     ram_w = max(0.0, weight_gb - gpu_w)
-    bpt = kv_bytes_per_token(cfg)
+    bpt = kv_bytes_per_token(cfg, ram_kv_type)
+    bpt_gpu = kv_bytes_per_token(cfg, gpu_kv_type)
     bpt_f16 = kv_bytes_per_token(cfg, "f16")
     gpu_free = max(0.0, vram_gb - reserve_vram_gb - gpu_w)
     gpu_kv_cap = min(gpu_kv_gb, gpu_free)
-    gpu_kv_tokens = min(context_tokens, int(gpu_kv_cap * 1e9 // max(bpt, 1)))
+    gpu_kv_tokens = min(context_tokens, int(gpu_kv_cap * 1e9 // max(bpt_gpu, 1)))
     ram_kv_tokens = context_tokens - gpu_kv_tokens
-    gpu_kv_used = gpu_kv_tokens * bpt / 1e9
+    gpu_kv_used = gpu_kv_tokens * bpt_gpu / 1e9
     ram_kv_used = ram_kv_tokens * bpt / 1e9
     gpu_total = gpu_w + reserve_vram_gb + gpu_kv_used
     ram_ai = ram_w + ram_kv_used
     return {
         "context_tokens": context_tokens,
         "kv_bytes_per_token": bpt,
-        "kv_cache_type": KV_CACHE_TYPE,
+        "kv_cache_type": f"gpu={gpu_kv_type}/ram={ram_kv_type}",
+        "gpu_kv_cache_type": gpu_kv_type,
+        "ram_kv_cache_type": ram_kv_type,
+        "gpu_kv_bytes_per_token": bpt_gpu,
+        "ram_kv_bytes_per_token": bpt,
         "kv_f16_bytes_per_token": bpt_f16,
+        "gpu_kv_KB_per_token": round(bpt_gpu / 1024, 2),
         "kv_KB_per_token": round(bpt / 1024, 2),
         "weight_4bit_GB": round(weight_gb, 4),
         "gpu_weight_GB": round(gpu_w, 4),
@@ -230,6 +241,7 @@ def runtime_env() -> dict:
         "OLLAMA_KEEP_ALIVE": KEEP_ALIVE,
         "OLLAMA_GPU_OVERHEAD": str(int(GPU_RESERVE_GB * 1e9)),  # 700,000,000B = 0.70GB 预留
         "OLLAMA_IGPU_ENABLE": "0",  # 只走 RTX 4060，不把层拆给集显
+        "OLLAMA_GPU_KV_CACHE_TYPE": GPU_KV_CACHE_TYPE,  # 混合KV补丁读取：GPU q8_0 / CPU f16
     }
 
 
@@ -237,7 +249,7 @@ def performance_plan() -> dict:
     """同资源下的性能/成本优化清单（不改模型、不改显存/内存预算）。"""
     return {
         "same_vram_budget_GB": VRAM_GB,
-        "same_ram_ai_GB": 10.9303,
+        "same_ram_ai_GB": 10.234,
         "model_resident": KEEP_ALIVE,
         "prefix_kv_reuse": True,
         "num_parallel": 1,
@@ -246,6 +258,9 @@ def performance_plan() -> dict:
         "thread_policy": "physical_cores",
         "reload_each_request": False,
         "vram_overhead_bytes": int(GPU_RESERVE_GB * 1e9),
+        "gpu_kv_cache_type": GPU_KV_CACHE_TYPE,
+        "ram_kv_cache_type": RAM_KV_CACHE_TYPE,
+        "mixed_kv_runtime_patch_required": True,
         "igpu_disabled": True,
         "warmup_after_deploy": True,
         "num_gpu_auto_tune_script": "tune_ollama_windows.ps1",
@@ -303,7 +318,7 @@ def main():
           f"上下文：{m['context_tokens']} tokens；152K 预填充约 {p['total_TFLOPs']:.1f} TFLOP")
     print(f"RTX 4060 显存：{m['gpu_weight_GB']:.3f} 权重 + {m['reserve_vram_GB']:.1f} 预留 + "
           f"{m['gpu_kv_GB']:.2f}GB KV（{m['gpu_kv_tokens']} tokens） = {m['gpu_total_GB']:.3f}GB；"
-          f"预算 {VRAM_GB:.2f}GB；较 8.0GB 版省 {m['vram_saved_GB']:.3f}GB，内存 {m['ram_ai_total_GB']:.4f}GB")
+          f"预算 {VRAM_GB:.2f}GB；较 7.89GB 预算省 {m['vram_saved_GB']:.3f}GB，内存 {m['ram_ai_total_GB']:.4f}GB")
     print(f"AI 自身内存：{m['ram_weight_GB']:.3f} 权重 + {m['ram_kv_GB']:.3f}GB KV（{m['ram_kv_tokens']} tokens）"
           f" = {m['ram_ai_total_GB']:.4f}GB（较上一版省 {m['ram_saved_GB']:.4f}GB）")
     print(f"下限检查：显存≥{GPU_FLOOR_GB}GB={m['meets_gpu_floor']}；"
