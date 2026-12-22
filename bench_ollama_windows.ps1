@@ -38,7 +38,16 @@ function Invoke-OllamaGenerate {
   }
 }
 
+function Get-GpuMemMiB {
+  try {
+    $out = & nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+    if ($out) { return [double]$out }
+  } catch {}
+  return $null
+}
+
 Write-Host "Benchmark model: $ModelName  (same 7.89GB VRAM / 10.9303GB RAM budget)"
+$gpuBefore = Get-GpuMemMiB
 Write-Host "1/4 cold load + tiny output ..."
 $cold = Invoke-OllamaGenerate -Prompt "Reply only: OK" -NumPredict 1
 
@@ -56,9 +65,14 @@ if ($pref1.prompt_eval_s -gt 0 -and $pref2.prompt_eval_s -gt 0) {
   $prefixSpeedup = [math]::Round($pref1.prompt_eval_s / $pref2.prompt_eval_s, 2)
 }
 
+$gpuAfter = Get-GpuMemMiB
+$gpuDeltaMiB = if ($null -ne $gpuBefore -and $null -ne $gpuAfter) { [math]::Round($gpuAfter - $gpuBefore, 1) } else { $null }
+$gpuBudgetMiB = [math]::Round(7.89e9 / 1048576, 1)
+
 $report = [PSCustomObject]@{
   model = $ModelName
-  resource_budget = @{ vram_GB = 7.89; ram_ai_GB = 10.9303; keep_alive = "30m"; num_parallel = 1 }
+  resource_budget = @{ vram_GB = 7.89; ram_ai_GB = 10.9303; keep_alive = "30m"; num_parallel = 1; gpu_budget_MiB = $gpuBudgetMiB }
+  gpu_memory = @{ before_MiB = $gpuBefore; after_MiB = $gpuAfter; delta_MiB = $gpuDeltaMiB; within_budget = if ($null -ne $gpuDeltaMiB) { $gpuDeltaMiB -le $gpuBudgetMiB } else { $null } }
   cold = $cold
   warm_decode = $warm
   prefix_first = $pref1
@@ -71,4 +85,5 @@ Write-Host ""
 Write-Host ("Warm decode: {0} tok/s | {1} s / 1K output tokens" -f $warm.decode_tok_s, $warm.sec_per_1k_output)
 Write-Host ("Prompt prefill: {0} tok/s | repeat-request prefix speedup: {1}x" -f $pref1.prefill_tok_s, $prefixSpeedup)
 Write-Host ("Cold load: {0} s (only paid once per 30m keep-alive window)" -f $cold.load_s)
+if ($null -ne $gpuDeltaMiB) { Write-Host ("GPU used delta: {0} MiB (budget {1} MiB, within={2})" -f $gpuDeltaMiB, $gpuBudgetMiB, ($gpuDeltaMiB -le $gpuBudgetMiB)) }
 Write-Host ("Report written: {0}" -f (Resolve-Path $OutFile))

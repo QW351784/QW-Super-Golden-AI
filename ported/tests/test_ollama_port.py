@@ -87,6 +87,8 @@ class TestOllamaPort(unittest.TestCase):
         self.assertEqual(env["OLLAMA_KEEP_ALIVE"], "30m")
         self.assertEqual(env["OLLAMA_NUM_PARALLEL"], "1")
         self.assertEqual(env["OLLAMA_FLASH_ATTENTION"], "1")
+        self.assertEqual(env["OLLAMA_GPU_OVERHEAD"], "700000000")
+        self.assertEqual(env["OLLAMA_IGPU_ENABLE"], "0")
         perf = ollama_port.performance_plan()
         self.assertEqual(perf["same_vram_budget_GB"], 7.89)
         self.assertEqual(perf["same_ram_ai_GB"], 10.9303)

@@ -65,7 +65,7 @@ ollama run qw-hybrid-4060-ollama
 
 - 显存预算 **7.89GB**；`ollama ps` 超过就调小 `num_gpu`。
 - AI 自身内存规划约 **10.9303GB**。
-- 环境变量：`OLLAMA_MODELS=D:\ollama-models`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=f16`、`OLLAMA_CONTEXT_LENGTH=170929`、`OLLAMA_NUM_PARALLEL=1`、`OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_KEEP_ALIVE=30m`。
+- 环境变量：`OLLAMA_MODELS=D:\ollama-models`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=f16`、`OLLAMA_CONTEXT_LENGTH=170929`、`OLLAMA_NUM_PARALLEL=1`、`OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_KEEP_ALIVE=30m`、`OLLAMA_GPU_OVERHEAD=700000000`、`OLLAMA_IGPU_ENABLE=0`。
 - `num_thread` 自动设为 CPU 物理核心数（不增加内存）；`num_batch` 保持 256。
 
 ## 5. 结论
@@ -95,3 +95,17 @@ ollama run qw-hybrid-4060-ollama
 输出 `ollama_perf_report.json`，核心看三项：`warm_decode.decode_tok_s`（越高越好）、`warm_decode.sec_per_1k_output`（越低成本越低）、`prefix_prefill_speedup`（重复前缀复用收益）。
 
 > 说明：模型结构、170,929 上下文与 f16 KV 均未变；这里降低的是“重复加载 + 重复前缀重算 + 线程争抢”的推理成本，而不是改模型数据。真正冷启动的首次加载时间不可避免。
+
+
+## 7. 第二轮同资源优化：显存硬边界 + 自动层分配
+
+- `OLLAMA_GPU_OVERHEAD=700000000`：明确让 Ollama 给每张 GPU 留 0.70GB，物理 8GiB 显存中最多用约 7.89GB，避免自动拟合吃穿或浪费预算。
+- `OLLAMA_IGPU_ENABLE=0`：只用 RTX 4060，不把层/上下文拆到集显，避免跨 GPU 拷贝和低速路径。
+- `tune_ollama_windows.ps1`：在同一 7.89GB 显存与 10.9303GB 内存预算内，自动扫描 `num_gpu` 候选，用 `nvidia-smi` 增量显存校验 7.14–7.89GB，并测暖机 decode tok/s，选出更快且不越界的层分配；只改层放置，不改模型/上下文/KV/批大小。
+- `bench_ollama_windows.ps1`：报告新增 `gpu_memory.delta_MiB` 与 `within_budget`，同时量化冷加载、decode 成本、前缀复用。
+
+```powershell
+.\tune_ollama_windows.ps1 -ModelName qw-hybrid-4060-ollama
+```
+
+跑完后按输出的最佳 `num_gpu` 修改 `Modelfile.ollama` 并重新 `ollama create`；若没有候选落入窗口，说明后台程序占用显存，先关闭占用程序再测。

@@ -228,6 +228,8 @@ def runtime_env() -> dict:
         "OLLAMA_NUM_PARALLEL": "1",
         "OLLAMA_MAX_LOADED_MODELS": "1",
         "OLLAMA_KEEP_ALIVE": KEEP_ALIVE,
+        "OLLAMA_GPU_OVERHEAD": str(int(GPU_RESERVE_GB * 1e9)),  # 700,000,000B = 0.70GB 预留
+        "OLLAMA_IGPU_ENABLE": "0",  # 只走 RTX 4060，不把层拆给集显
     }
 
 
@@ -243,6 +245,10 @@ def performance_plan() -> dict:
         "num_batch": 256,
         "thread_policy": "physical_cores",
         "reload_each_request": False,
+        "vram_overhead_bytes": int(GPU_RESERVE_GB * 1e9),
+        "igpu_disabled": True,
+        "warmup_after_deploy": True,
+        "num_gpu_auto_tune_script": "tune_ollama_windows.ps1",
     }
 
 
