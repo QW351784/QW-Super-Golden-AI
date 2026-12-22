@@ -56,4 +56,5 @@ ollama run qw-hybrid-4060-ollama
 - 固定 `SYSTEM` 前缀：系统提示/工具定义/对话前缀命中 KV，不重算。
 - `num_thread=CPU 物理核心数`：降低 CPU 侧线程争抢。
 - `OLLAMA_NUM_PARALLEL=1`、`OLLAMA_FLASH_ATTENTION=1`：不复制 KV，减少临时缓冲。
+- 部署后自动预热：模型加载 + 固定 SYSTEM 前缀预填充一次，首个用户请求不再付冷启动/系统前缀重算成本；预热后把 Ollama 进程设为高优先级，不增加显存/内存。
 - 显存不增加、内存 10.2340GB、GPU q8_0 KV 仅影响 GPU 侧 KV 精度；权重/上下文/功能对象不变。

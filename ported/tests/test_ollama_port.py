@@ -97,6 +97,9 @@ class TestOllamaPort(unittest.TestCase):
         self.assertEqual(perf["same_ram_ai_GB"], 10.234)
         self.assertTrue(perf["prefix_kv_reuse"])
         self.assertFalse(perf["reload_each_request"])
+        self.assertTrue(perf["warmup_after_deploy"])
+        self.assertTrue(perf["high_priority_after_warmup"])
+        self.assertTrue(perf["mixed_kv_runtime_patch_required"])
 
 
 if __name__ == "__main__":

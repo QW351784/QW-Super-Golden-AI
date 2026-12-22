@@ -263,6 +263,7 @@ def performance_plan() -> dict:
         "mixed_kv_runtime_patch_required": True,
         "igpu_disabled": True,
         "warmup_after_deploy": True,
+        "high_priority_after_warmup": True,
         "num_gpu_auto_tune_script": "tune_ollama_windows.ps1",
     }
 
