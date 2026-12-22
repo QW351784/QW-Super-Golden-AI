@@ -46,7 +46,7 @@ function Get-GpuMemMiB {
   return $null
 }
 
-Write-Host "Benchmark model: $ModelName  (same 7.89GB VRAM / 10.9303GB RAM budget)"
+Write-Host "Benchmark model: $ModelName  (physical 8GiB VRAM / 10.234GB RAM budget)"
 $gpuBefore = Get-GpuMemMiB
 Write-Host "1/4 cold load + tiny output ..."
 $cold = Invoke-OllamaGenerate -Prompt "Reply only: OK" -NumPredict 1
@@ -67,11 +67,11 @@ if ($pref1.prompt_eval_s -gt 0 -and $pref2.prompt_eval_s -gt 0) {
 
 $gpuAfter = Get-GpuMemMiB
 $gpuDeltaMiB = if ($null -ne $gpuBefore -and $null -ne $gpuAfter) { [math]::Round($gpuAfter - $gpuBefore, 1) } else { $null }
-$gpuBudgetMiB = [math]::Round(7.89e9 / 1048576, 1)
+$gpuBudgetMiB = [math]::Round(8.589934592e9 / 1048576, 1)
 
 $report = [PSCustomObject]@{
   model = $ModelName
-  resource_budget = @{ vram_GB = 7.89; ram_ai_GB = 10.9303; keep_alive = "30m"; num_parallel = 1; gpu_budget_MiB = $gpuBudgetMiB }
+  resource_budget = @{ vram_GB = 8.589934592; ram_ai_GB = 10.234; keep_alive = "30m"; num_parallel = 1; gpu_budget_MiB = $gpuBudgetMiB }
   gpu_memory = @{ before_MiB = $gpuBefore; after_MiB = $gpuAfter; delta_MiB = $gpuDeltaMiB; within_budget = if ($null -ne $gpuDeltaMiB) { $gpuDeltaMiB -le $gpuBudgetMiB } else { $null } }
   cold = $cold
   warm_decode = $warm
