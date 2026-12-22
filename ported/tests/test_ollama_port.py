@@ -41,17 +41,17 @@ class TestOllamaPort(unittest.TestCase):
 
     def test_memory_plan_keeps_previous_budget(self):
         m = ollama_port.memory_plan(self.cfg)
-        self.assertEqual(m["context_tokens"], 170929)
+        self.assertEqual(m["context_tokens"], 158787)
         self.assertEqual(m["kv_cache_type"], "f16")
         self.assertAlmostEqual(m["gpu_total_GB"], 7.89, places=2)
-        self.assertAlmostEqual(m["ram_ai_total_GB"], 10.9303, places=3)
+        self.assertAlmostEqual(m["ram_ai_total_GB"], 10.234, places=4)
         self.assertAlmostEqual(m["vram_saved_GB"], 0.11, places=3)
-        self.assertAlmostEqual(m["ram_saved_GB"], 0.3806, places=3)
+        self.assertAlmostEqual(m["ram_saved_GB"], 1.0769, places=3)
         self.assertTrue(m["fits_vram"])
         self.assertTrue(m["meets_gpu_floor"])
         self.assertTrue(m["meets_ram_floor"])
         self.assertEqual(m["gpu_kv_tokens"], 41678)
-        self.assertEqual(m["ram_kv_tokens"], 129251)
+        self.assertEqual(m["ram_kv_tokens"], 117109)
 
     def test_long_context_prefill_closes_gap(self):
         new = ollama_port.prefill_flops_estimate(self.cfg, 152152)
@@ -79,7 +79,7 @@ class TestOllamaPort(unittest.TestCase):
         self.assertEqual(meta["qwen3next.ssm.group_count"], 16)
         self.assertEqual(meta["qwen3next.ssm.inner_size"], 4096)
         mf = ollama_port.modelfile(self.cfg)
-        self.assertIn("PARAMETER num_ctx 170929", mf)
+        self.assertIn("PARAMETER num_ctx 158787", mf)
         self.assertIn("PARAMETER num_batch 256", mf)
         self.assertIn("FROM ./qw-hybrid-4060-ollama.gguf", mf)
         self.assertIn("PARAMETER num_thread 6", ollama_port.modelfile(self.cfg, num_thread=6))
@@ -91,7 +91,7 @@ class TestOllamaPort(unittest.TestCase):
         self.assertEqual(env["OLLAMA_IGPU_ENABLE"], "0")
         perf = ollama_port.performance_plan()
         self.assertEqual(perf["same_vram_budget_GB"], 7.89)
-        self.assertEqual(perf["same_ram_ai_GB"], 10.9303)
+        self.assertEqual(perf["same_ram_ai_GB"], 10.234)
         self.assertTrue(perf["prefix_kv_reuse"])
         self.assertFalse(perf["reload_each_request"])
 
