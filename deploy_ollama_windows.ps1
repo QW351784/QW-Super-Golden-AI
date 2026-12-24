@@ -4,7 +4,8 @@ param(
   [string]$ModelsDir = "D:\ollama-models",
   [string]$BaseUrl = "http://127.0.0.1:11434",
   [switch]$SkipCreate,
-  [switch]$SkipWarmup
+  [switch]$SkipWarmup,
+  [switch]$SetHighPerformance
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,7 +47,22 @@ try {
   $physicalCores = [int](Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum
 } catch {}
 if ($physicalCores -le 0) { $physicalCores = [int][Environment]::ProcessorCount }
-Write-Host "CPU 物理核心数：$physicalCores（num_thread=$physicalCores，不增加内存）"
+$logicalCores = [int][Environment]::ProcessorCount
+Write-Host "CPU 物理核心数：$physicalCores / 逻辑核心数：$logicalCores（num_thread=$physicalCores，不增加内存）"
+
+if ($SetHighPerformance) {
+  try {
+    powercfg /setactive SCHEME_MIN | Out-Null
+    Write-Host "已切换 Windows 高性能电源计划（不增加显存/内存）。"
+  } catch { Write-Warning "切换高性能电源计划失败：$($_.Exception.Message)" }
+} else {
+  try {
+    $scheme = (powercfg /getactivescheme) -join " "
+    if ($scheme -notmatch "High performance|高性能") {
+      Write-Host "提示：当前非高性能电源计划；可给本脚本加 -SetHighPerformance 以稳定 CPU/GPU 频率。"
+    }
+  } catch {}
+}
 
 Write-Host "模型目录：$ModelsDir"
 Write-Host "建议：重启 Ollama 托盘程序后再执行 ollama create/run，环境变量才会全部生效。"
@@ -89,8 +105,18 @@ if (-not $SkipWarmup) {
   }
   if ($warmed) {
     Write-Host "预热完成：模型与固定 SYSTEM 前缀已就绪。"
+    $pinMask = $null
+    if ($physicalCores -gt 0 -and $physicalCores -lt $logicalCores -and $physicalCores -le 64) {
+      $pinMask = [int64](([int64]1 -shl $physicalCores) - 1)
+    }
     Get-Process -Name "ollama*" -ErrorAction SilentlyContinue | ForEach-Object {
       try { $_.PriorityClass = "High" } catch {}
+      if ($null -ne $pinMask) {
+        try { $_.ProcessorAffinity = [IntPtr]$pinMask } catch {}
+      }
+    }
+    if ($null -ne $pinMask) {
+      Write-Host ("已将 Ollama 绑定到前 {0} 个物理核心（掩码 0x{1:X}），避免超线程争抢。" -f $physicalCores, $pinMask)
     }
     Write-Host "已将 Ollama 进程设为高优先级（不增加内存/显存）。"
   } else {

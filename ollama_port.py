@@ -264,6 +264,8 @@ def performance_plan() -> dict:
         "igpu_disabled": True,
         "warmup_after_deploy": True,
         "high_priority_after_warmup": True,
+        "physical_core_affinity": True,
+        "high_performance_power_plan_switch": True,
         "num_gpu_auto_tune_script": "tune_ollama_windows.ps1",
     }
 

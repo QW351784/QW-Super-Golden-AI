@@ -99,6 +99,8 @@ class TestOllamaPort(unittest.TestCase):
         self.assertFalse(perf["reload_each_request"])
         self.assertTrue(perf["warmup_after_deploy"])
         self.assertTrue(perf["high_priority_after_warmup"])
+        self.assertTrue(perf["physical_core_affinity"])
+        self.assertTrue(perf["high_performance_power_plan_switch"])
         self.assertTrue(perf["mixed_kv_runtime_patch_required"])
 
 

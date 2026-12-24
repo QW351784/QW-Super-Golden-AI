@@ -57,4 +57,6 @@ ollama run qw-hybrid-4060-ollama
 - `num_thread=CPU 物理核心数`：降低 CPU 侧线程争抢。
 - `OLLAMA_NUM_PARALLEL=1`、`OLLAMA_FLASH_ATTENTION=1`：不复制 KV，减少临时缓冲。
 - 部署后自动预热：模型加载 + 固定 SYSTEM 前缀预填充一次，首个用户请求不再付冷启动/系统前缀重算成本；预热后把 Ollama 进程设为高优先级，不增加显存/内存。
+- CPU 物理核心亲和绑定：在 4c8t 等超线程机器上把 Ollama 绑定到前 N 个物理核心（N=物理核心数），避免与超线程兄弟核心争抢缓存/算力。
+- 可选高性能电源计划：`deploy_ollama_windows.ps1 -SetHighPerformance` 调用 `powercfg /setactive SCHEME_MIN`，稳定 CPU/GPU 频率；不加开关不会改系统设置。
 - 显存不增加、内存 10.2340GB、GPU q8_0 KV 仅影响 GPU 侧 KV 精度；权重/上下文/功能对象不变。
