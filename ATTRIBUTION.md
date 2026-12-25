@@ -28,6 +28,10 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 
 未被接管、保持原归属：GLM-5.3 网络安全、MiMo-V2.6 音频/视频全模态、Gemma-4-31B 单卡通用智能、OLMo-3.1 全流程可复现、Kimi-K3.1 Pro 综合智能指数（AA 47 vs 41）。
 
+## 2026-12-25 复核：Kimi K3.2 Flash
+
+月之暗面 2026-12-22 发布 Kimi K3.2 Flash（不是“T3.5 Flash”）。官方称 API 与开放权重将在未来几周推出，截至本日 Hugging Face / ModelScope 未见开放权重与源码副本；且官方说明 K3.1 Pro 在更高难度任务上仍更强。因此**不替换**现有 Kimi-K3 参考副本与 Kimi-K3.1 Pro 归属，待权重、config、许可开放后再评估。详见 [`ported/RESCREEN_KIMI_K3_2_FLASH_2026-12-25.md`](ported/RESCREEN_KIMI_K3_2_FLASH_2026-12-25.md)。
+
 本仓库主体代码：Apache-2.0。
 
 `ported/vendor/` 的来源、commit 与许可见各目录 `SOURCE.md`；其中 DeepSeek、Kimi、GLM、Qwen、Step、OLMo 附有上游 LICENSE 副本。MiMo、Nemotron、Gemma 未附独立 LICENSE 文件，使用时以上游 README/模型卡为准。
