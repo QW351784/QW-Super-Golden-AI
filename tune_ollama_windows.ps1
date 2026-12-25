@@ -5,6 +5,7 @@ param(
   [double]$MinGpuDeltaGB = 6.35,
   [double]$MaxGpuDeltaGB = 6.50,
   [int]$DecodeTokens = 24,
+  [switch]$ApplyBest,
   [string]$OutFile = "ollama_tune_report.json"
 )
 
@@ -86,7 +87,7 @@ $report = [PSCustomObject]@{
   constraints = @{
     min_gpu_delta_GB = $MinGpuDeltaGB
     max_gpu_delta_GB = $MaxGpuDeltaGB
-    note = "Keeps GPU within 7.89GB and RAM around 10.93GB; changes only layer split (num_gpu), not model/context/KV/batch."
+    note = "Keeps GPU within the 7.89GB budget window; changes only layer split (num_gpu), not model/context/KV/batch."
   }
   candidates = $rows
   best = $best
@@ -97,6 +98,23 @@ $rows | Format-Table num_gpu, gpu_delta_GB, decode_tok_s, accepted, note -AutoSi
 if ($null -ne $best) {
   Write-Host ("Best num_gpu={0}: {1} tok/s, GPU delta {2}GB" -f $best.num_gpu, $best.decode_tok_s, $best.gpu_delta_GB)
   Write-Host ("Apply: change 'PARAMETER num_gpu {0}' in Modelfile, rerun ollama create {1} -f Modelfile.ollama" -f $best.num_gpu, $ModelName)
+  if ($ApplyBest) {
+    $mf = Join-Path (Get-Location) "Modelfile.ollama"
+    if (-not (Test-Path -LiteralPath $mf)) {
+      Write-Warning "未找到 $mf；先用 deploy_ollama_windows.ps1 生成 Modelfile。"
+    } else {
+      $text = Get-Content -Raw -LiteralPath $mf
+      $newLine = "PARAMETER num_gpu " + [string]$best.num_gpu
+      if ($text -match '(?m)^PARAMETER\s+num_gpu\s+\d+\s*$') {
+        $text = [regex]::Replace($text, '(?m)^PARAMETER\s+num_gpu\s+\d+\s*$', $newLine)
+      } else {
+        $text = $text.TrimEnd() + "`n" + $newLine + "`n"
+      }
+      Set-Content -LiteralPath $mf -Value $text -Encoding UTF8
+      & ollama create $ModelName -f $mf
+      Write-Host ("已自动写入 {0} 并重建 {1}；资源预算不变。" -f $mf, $ModelName)
+    }
+  }
 } else {
   Write-Host "No candidate fit the 6.35..6.50GB GPU delta window. Check baseline apps using VRAM and rerun."
 }

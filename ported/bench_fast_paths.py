@@ -25,6 +25,7 @@ from modeling_fusion import (  # noqa: E402
     MLAttention,
     Mamba2Block,
     MoE,
+    RMSNorm,
     RotaryEmbedding,
 )
 
@@ -159,6 +160,46 @@ def main():
 
     a, b = bench(dec_cache, 1, 3), bench(dec_full, 1, 3)
     res["decode16_cache_vs_full_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    # 5) GLM-5.4 IndexShare：4 个 MLA 层只跑 1 次 indexer vs 每层都跑
+    cfg5 = FusionConfig.from_json(cfg_tiny)
+    cfg5.num_hidden_layers = 5
+    cfg5.attn_types = ["delta", "mla", "mla", "mla", "mla"]
+    cfg5.moe_layers = [True] * 5
+    cfg5.index_shared_every = 4
+    ids5 = torch.randint(0, cfg5.vocab_size, (1, 96))
+    reuse_off = FusionModel(cfg5).eval()
+    cfg5.index_reuse_enabled = True
+    reuse_on = FusionModel(cfg5).eval()
+
+    def run_off():
+        with torch.no_grad():
+            reuse_off(input_ids=ids5)
+
+    def run_on():
+        with torch.no_grad():
+            reuse_on(input_ids=ids5)
+
+    a, b = bench(run_on), bench(run_off)
+    res["indexshare_on_vs_off_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
+
+    # 6) RMSNorm：F.rms_norm 融合算子 vs 手写 float32 归约
+    rn = RMSNorm(256).eval()
+    xr = torch.randn(64, 512, 256)
+
+    def norm_fused():
+        with torch.no_grad():
+            rn(xr)
+
+    def norm_manual():
+        with torch.no_grad():
+            dtype = xr.dtype
+            xf = xr.float()
+            xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + rn.eps)
+            _ = (xf * rn.weight.float()).to(dtype)
+
+    a, b = bench(norm_fused), bench(norm_manual)
+    res["rmsnorm_fused_vs_manual_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
 

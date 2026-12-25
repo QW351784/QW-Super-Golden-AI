@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-20",
+  "updated": "2026-12-25",
   "items": [
     {
       "name": "linear_attention_hybrid",
@@ -225,6 +225,62 @@
         "NVIDIA"
       ],
       "qw_status": "external"
+    },
+    {
+      "name": "loop_transformer",
+      "layer": "architecture",
+      "source": [
+        "GLM-5.4"
+      ],
+      "qw_status": "implemented",
+      "note": "中段层重复执行 loop_passes 次，存储层数/参数量不变；FusionConfig.execution_schedule + KVCache 槽位，单测已通过"
+    },
+    {
+      "name": "shared_indexer_reuse_topk",
+      "layer": "architecture",
+      "source": [
+        "GLM-5.4",
+        "GLM-5.3"
+      ],
+      "qw_status": "implemented",
+      "note": "每 index_shared_every 个 MLA 层跑一次完整 DSIndexer，其余层复用 top-k mask；index_reuse_enabled 默认关闭，单测 4 层 MLA 只触发 1 次 indexer forward"
+    },
+    {
+      "name": "dfly2_zero_kv_drafter",
+      "layer": "speculative",
+      "source": [
+        "Hy4.1 flash",
+        "Tencent DFly2 / AngelSpec"
+      ],
+      "qw_status": "reference_implemented",
+      "note": "DFly2Drafter 5 层草稿器复用目标 sparse KV + indexer top-k，无 k_proj/v_proj、无草稿 KV cache；需目标特定训练权重"
+    },
+    {
+      "name": "fused_rmsnorm",
+      "layer": "kernel",
+      "source": [
+        "PyTorch 2.4+ F.rms_norm"
+      ],
+      "qw_status": "implemented",
+      "note": "modeling_fusion.RMSNorm 优先使用融合算子；GPU 单内核，CPU 数值对照误差 0"
+    },
+    {
+      "name": "cuda_module_loading_lazy",
+      "layer": "serving",
+      "source": [
+        "CUDA"
+      ],
+      "qw_status": "deploy_script",
+      "note": "deploy_ollama_windows.ps1 写入 CUDA_MODULE_LOADING=LAZY，缩短启动/预热；预热后内核驻留，不改稳态显存"
+    },
+    {
+      "name": "benchmark_median_and_auto_apply",
+      "layer": "tooling",
+      "source": [
+        "QW local tooling"
+      ],
+      "qw_status": "implemented",
+      "note": "bench 脚本预热+多轮取中位数；tune 脚本 -ApplyBest 自动写回最快且满足显存窗口的 num_gpu 并重建模型"
     }
   ]
 }

@@ -36,7 +36,7 @@ python3 count_params.py config.json
 每 token 激活（纯文本）：877.99B
 ```
 
-## 2. 九家怎么合并（2026-12-16 按 1214 复筛后的归属）
+## 2. 九家怎么合并（2026-12-16 按 1214 复筛后的归属；2026-12-25 追加 GLM-5.4 / Hy4.1 flash 机制）
 
 DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属于别家的维度上已经反超，这 4 项在 QW 里改由 1214 供给；另有 4 家的最强项它抢不走。逐项证据见 [`ported/RESCREEN_1214.md`](ported/RESCREEN_1214.md)。
 
@@ -45,8 +45,10 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | **DeepSeek-V4.1-Flash-1214** | 同智能成本最低 + **编码与 Agent 执行** + **端到端效率/每任务成本** + **长上下文 KV 显存** + **中文综合** | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache（890 B/token）、Engram n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机（block 5 / Markov 偏置 / 置信度头）、并行工具调用与 CUA Agent 轨迹、FP8+FP4 配方 |
 | **Kimi-K3.1 Pro** | 开源智能上限（综合智能指数；编码/Agent 执行已被 1214 接管） | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
 | **GLM-5.3** | 网络安全第一（1214 抢不走：ExploitBench 12% vs 0.2%） | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
+| **GLM-5.4**（2026-12-23 开放权重） | 长链推理/循环深度（AA 37，综合仍低于 Kimi K3.1 Pro 43） | **Loop Transformer**（中段 28 层执行两遍，不增权重；配置 `loop_start_layer/loop_end_layer/loop_passes`）、每 4 个 MLA 层共享一次 indexer top-k（`index_reuse_enabled`）、MTP + DFlash2 |
 | **Qwen4-35B** | 单卡可跑 + 1M（中文综合已被 1214 接管） | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
 | **MiMo-V2.6** | 全模态第一（视觉/音频/视频，1214 无音频无视频） | ViT + 音频编码器 + 独立模态 token 路由 |
+| **Hy4.1 flash**（2026-12-24 开放权重） | 办公/电脑操作与低成本 Agent（厂商 OSWorld 2.1 74.9%；暂无独立综合榜分） | **DFly2.1 零 KV 草稿器**（5 层 0.85B，复用目标 KV + indexer top-k，`DFly2Drafter`）、1:3 Sparse/SWA、LatentMoE、Engram n-gram |
 | **Step-5** | 同智能最省输出 token（端到端效率/每任务成本已被 1214 接管） | head-wise attention gate、滑窗 128、fp32 残差、稀疏 indexer 预算控制 |
 | **Nemotron-3.5** | Mamba-2 混合层 + 单机吞吐（长上下文 KV 显存已被 1214 接管） | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
 | **Gemma-4-31B** | 单卡通用智能（1214 自部署需约 614GB 显存，抢不走） | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
@@ -75,7 +77,10 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.789GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10.234GB（3.509GB 权重 + 6.725GB KV = 10.234GB，152,152 tokens 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
 | `config_ollama_4060.json` | **Ollama Qwen3-Next 混合结构版（全指标追平/超越；GPU q8_0 KV / RAM f16 混合；显存7.89GB不增、内存10.2340GB）**：`qwen3next`（21 层 Gated DeltaNet + 7 层 Gated Attention，MoE 269 专家 top-6），14.789B 总参 / 1.234B 激活 / 4bit 8.319GB / 上下文 170,929 tokens；显存预算 7.89GB：4.8GB 权重 + 0.70GB 预留 + 1.6396GB GPU KV（53,820 tokens）；RAM KV 117,109 tokens/6.7154GB，AI 内存 10.2340GB；152K 预填充约 1039 TFLOP；`OLLAMA_GPU_KV_CACHE_TYPE=q8_0`、常驻/前缀复用、禁用集显、基准与层分配调优（详见 `ported/OLLAMA_PORT.md`） |
 | `ollama_port.py` | Ollama 标准结构参数、KV、显存/内存预算与 GGUF metadata / Modelfile 生成 |
-| `deploy_ollama_windows.ps1` | 本地 Windows 一键设置 Ollama 环境并创建模型（需先准备标准 GGUF 权重） |
+| `deploy_ollama_windows.ps1` | 本地 Windows 一键设置 Ollama 环境并创建模型（需先准备标准 GGUF 权重）；含 `CUDA_MODULE_LOADING=LAZY`、预热、高优先级与物理核心绑定 |
+| `bench_ollama_windows.ps1` | 预热 + 多轮取中位数的 Ollama 性能/显存基准（默认 3 轮，避免单次噪声） |
+| `tune_ollama_windows.ps1` | 同显存预算窗口扫 `num_gpu`；加 `-ApplyBest` 自动写回最优层切分并重建模型 |
+| `optimize_ollama_windows.ps1` | 一键串联：可选高性能电源计划 → 自动调 `num_gpu` 并应用 → 多轮中位数基准 |
 | `config_tiny.json` | 0.37M 验证配置（CPU 可跑） |
 | `modeling_fusion.py` | 全部模型实现（单文件，纯 PyTorch） |
 | `count_params.py` | 按公式统计参数量，不分配显存 |
@@ -115,9 +120,10 @@ python3 train_tiny.py
 
 - `ported/vendor/`：DeepSeek（已升级到 2026-12-14 的 **V4.1-Flash-1214**，含 `inference/`、`encoding/`、`vision.py`）、Kimi（K3.1 Pro 多模态处理器 + K3 modeling）、GLM、Qwen、MiMo（Pro/Flash + `dflash/` 投机解码 + `audio_tokenizer/`）、Step、Nemotron、Gemma、OLMo 的源码/配置副本，每家带 `SOURCE.md`，能附许可的附了 `LICENSE`。
 - `ported/adapters/`：WSD 调度、参数分组、原子 checkpoint、合成/packed 数据、蒸馏损失、aux-free 路由偏置、MoE 统计、token 预算、多模态采样、DFlash 风格块投机解码 + DSpark 草稿布局/Markov 偏置/置信度头（`speculative.py`）。
-- `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板；`speculative.json` 记了 MiMo DFlash 与 DeepSeek 1214 DSpark 原值，`acceleration.json` 记了 25 条加速招数与 QW 状态。
+- `ported/recipes/`：数据配比、10T 训练模板、长上下文课程、多模态采样模板；`speculative.json` 记了 MiMo DFlash 与 DeepSeek 1214 DSpark 原值，`acceleration.json` 记了 31 条加速招数与 QW 状态。
 - `ported/RESCREEN_1214.md`：1214 升级后从 Kimi / Step-5 / Nemotron / Qwen4 手里接管了哪 4 个维度、哪 4 家抢不走、证据与口径问题。
 - `ported/RESCREEN_KIMI_K3_2_FLASH_2026-12-25.md`：Kimi K3.2 Flash 复核——权重尚未开放，不替换 Kimi-K3 / K3.1 Pro，开放后再评估。
+- `ported/RESCREEN_OPEN_MODELS_2026-12-25.md`：2026-12-25 新开源复筛——GLM-5.4（Loop/IndexShare）、Hy4.1 flash + DFly2（零 KV 草稿）、Amazon Ergo；说明谁值得加、谁不整体替换。
 - `ported/LEARN_2026-12.md`：2026-12-20 开源模型学习清单，共三批——第一批谁在记忆力/推理/速度/节能上更强；第二批 18 条可借鉴设计（循环层三件套、LatentMoE、零计算专家、DFlash/DSpark/ZAYA 自投机、KV 分层、Granite Switch 路由等）；第三批工程系统与训练稳定性（DeepInfer、AgentENV、GateFloor/GroupClip、MuonClip、MXFP4 QAT、OmniSIFT、gpt-oss-safeguard 等）；文末 **§10 按「只排除需要训练的」筛除后的清单**（仅排除需重训/RL/扩词表等，其余工具、思路、权重未开模型的非训练可借鉴点全部保留）。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 

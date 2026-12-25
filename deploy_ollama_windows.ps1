@@ -41,6 +41,9 @@ $env:OLLAMA_GPU_OVERHEAD = "700000000"
 $env:OLLAMA_IGPU_ENABLE = "0"
 [Environment]::SetEnvironmentVariable("OLLAMA_GPU_KV_CACHE_TYPE", "q8_0", "User")
 $env:OLLAMA_GPU_KV_CACHE_TYPE = "q8_0"
+# CUDA 内核按需加载：缩短 Ollama 启动/预热时间；预热后内核已驻留，不影响稳态解码速度
+[Environment]::SetEnvironmentVariable("CUDA_MODULE_LOADING", "LAZY", "User")
+$env:CUDA_MODULE_LOADING = "LAZY"
 
 $physicalCores = 0
 try {
@@ -127,4 +130,4 @@ if (-not $SkipWarmup) {
 Write-Host "显存预算 7.89GB 不增加；GPU 占用目标 7.14GB（GPU KV q8_0、RAM KV f16 需混合 KV 补丁）。高于 7.89GB 就调小 num_gpu。"
 Write-Host "模型常驻 keep_alive=30m；前缀 KV 复用已开启。"
 Write-Host "测性能/单 token 成本：.\bench_ollama_windows.ps1 -ModelName $ModelName"
-Write-Host "同预算自动调 num_gpu：.\tune_ollama_windows.ps1 -ModelName $ModelName"
+Write-Host "同预算自动调 num_gpu 并自动应用最优层切分：.\tune_ollama_windows.ps1 -ModelName $ModelName -ApplyBest"

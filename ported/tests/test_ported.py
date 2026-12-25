@@ -27,6 +27,8 @@ from ported.adapters import (
     BlockDraftHead,
     DSparkConfidenceHead,
     DSparkMarkovHead,
+    DFly2Drafter,
+    DFly2DraftLayer,
     build_dspark_draft_ids,
     build_target_layer_ids,
     extract_context_feature,
@@ -147,6 +149,70 @@ class TestSpeculative(unittest.TestCase):
         conf = DSparkConfidenceHead(hidden_size=16, markov_rank=8)
         score = conf(torch.randn(2, 2, 16), emb)
         self.assertEqual(tuple(score.shape), (2, 2))
+
+
+class TestOpenModelMechanisms(unittest.TestCase):
+    def test_glm54_loop_transformer_reuses_layers_without_extra_params(self):
+        base_cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        loop_cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        loop_cfg.loop_start_layer = 1
+        loop_cfg.loop_end_layer = 3
+        loop_cfg.loop_passes = 2
+        self.assertEqual(loop_cfg.execution_schedule(), [0, 1, 2, 1, 2, 3])
+        base = FusionModel(base_cfg)
+        loop = FusionModel(loop_cfg)
+        self.assertEqual(sum(p.numel() for p in base.parameters()),
+                         sum(p.numel() for p in loop.parameters()))
+        ids = torch.randint(0, 200, (2, 6))
+        out = loop(input_ids=ids)
+        self.assertEqual(tuple(out["logits"].shape), (2, 6, loop_cfg.vocab_size))
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+
+    def test_glm54_shared_indexer_reuses_topk_mask(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 5
+        cfg.attn_types = ["delta", "mla", "mla", "mla", "mla"]
+        cfg.moe_layers = [True] * 5
+        cfg.index_shared_every = 4
+        cfg.index_reuse_enabled = True
+        model = FusionModel(cfg)
+        calls = []
+        indexer = model.layers[1].attn.indexer
+        indexer.register_forward_hook(lambda m, i, o: calls.append(1))
+        ids = torch.randint(0, 200, (1, 6))
+        out = model(input_ids=ids)
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+        # 4 个 MLA 层共享一次完整 indexer，后 3 层复用同一个 top-k mask
+        self.assertEqual(len(calls), 1)
+
+    def test_fused_rmsnorm_matches_reference(self):
+        from modeling_fusion import RMSNorm
+        norm = RMSNorm(16, eps=1e-5).eval()
+        x = torch.randn(2, 5, 16)
+        ref = x.float()
+        ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + 1e-5)
+        ref = (ref * norm.weight.float()).to(x.dtype)
+        self.assertTrue(torch.allclose(norm(x), ref, atol=1e-6, rtol=1e-5))
+
+    def test_dfly2_drafter_has_no_own_kv_cache(self):
+        drafter = DFly2Drafter(hidden_size=32, vocab_size=64, num_layers=2,
+                               num_heads=4, index_topk=8)
+        self.assertEqual(drafter.extra_kv_cache_bytes(), 0)
+        self.assertFalse(any("k_proj" in n or "v_proj" in n for n in drafter.state_dict()))
+        self.assertTrue(all(not p.requires_grad or p.numel() for p in drafter.parameters()))
+        target_kv = []
+        keeps = []
+        for _ in range(2):
+            k = torch.randn(1, 4, 12, 8)
+            v = torch.randn(1, 4, 12, 8)
+            keep = torch.zeros(1, 1, 1, 12, dtype=torch.bool)
+            keep[..., :8] = True
+            target_kv.append((k, v))
+            keeps.append(keep)
+        draft_hidden = torch.randn(1, 3, 32)
+        logits = drafter(draft_hidden, target_kv, keeps)
+        self.assertEqual(tuple(logits.shape), (1, 3, 64))
+        self.assertTrue(torch.isfinite(logits).all())
 
 
 if __name__ == "__main__":

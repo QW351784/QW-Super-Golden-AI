@@ -1,4 +1,4 @@
-# 加速清单（2026-12-16 整理，已补 DeepSeek-V4.1-Flash-1214）
+# 加速清单（2026-12-25 更新：已补 DeepSeek-V4.1-Flash-1214、GLM-5.4、Hy4.1 flash/DFly2）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
@@ -9,7 +9,11 @@
 |---|---|---|---|---|
 | 线性注意力混合 | Kimi K3.1 Pro、Qwen4-35B、Nemotron-3.5 | KDA 69/93 层；Gated DeltaNet；Mamba-2 40/96 层 | 1M 上下文 KV 从 O(T) 降到常数状态；只有少数层存全量 KV | 已实现 DeltaNet + Mamba-2 + MLA 交替 |
 | 滑动窗口注意力 SWA | MiMo-V2.6、Step-5 | 60/70 层窗口 128；MiMo DFlash draft 5 层 SWA window 1024 | 大量层只算局部窗口，长上下文便宜 | 代码已做因果 + 窗口 mask（`MLAttention.window`） |
-| 稀疏索引注意力 | DeepSeek V4.1 DSA、GLM-5.3 IndexShare | top-k 选 token；跨层共享 indexer | 每 token 只读 top-k KV | 已实现 DSIndexer + 4 层共享 |
+| 稀疏索引注意力 | DeepSeek V4.1 DSA、GLM-5.3/5.4 IndexShare | top-k 选 token；GLM-5.4 每 4 个 MLA 层只跑一次完整 indexer，其余层复用其 top-k 掩码 | 每 token 只读 top-k KV；IndexShare 可省约 3/4 indexer 计算 | 已实现 DSIndexer + 4 层共享模块；`index_reuse_enabled` 开关让后 3 层复用 top-k（单测验证 4 层 MLA 只触发 1 次 indexer forward） |
+| Loop Transformer | GLM-5.4 | 78 层存储、中段 28 层执行两遍，共 106 层计算；不增加参数量 | 同参数量下提升循环深度/长链推理；代价是每 token 多约 1/3 层计算 | 已实现 `loop_start_layer/loop_end_layer/loop_passes` + `execution_schedule()`，含 KV cache 槽位；单测参数数不变、前向可用 |
+| DFly2 / DFly2.1 零 KV 草稿 | Hy4.1 flash、Tencent AngelSpec（Apache-2.0） | 5 层 0.85B 草稿器；每层复用目标模型对应稀疏注意力层的 KV 与 indexer top-k（最多约 2K keys）；不建草稿 KV | 草稿器零额外 KV 内存；每个草稿 token 注意力成本与上下文长度无关；官方口径相对 DSpark Agentic 接收长度 +10.4%、最高单项 4.2×（H20 高并发 64K SWE 吞吐 +81%） | 参考实现 `DFly2DraftLayer` / `DFly2Drafter` 已加到 `ported/adapters/speculative.py`；`extra_kv_cache_bytes()==0`，单测验证 |
+| 1:3 稀疏/SWA 交替 | Hy4.1 flash | 12 层 IndexPool 稀疏注意力 + 30 层滑窗（512 窗口）交替 | 多数层只算局部窗口，少数层做稀疏全局检索 | 现有 `attn_types` + `sliding_window` + `DSIndexer` 可组合；尚未加 Hy4 专用 1:3 调度预设 |
+| 融合 RMSNorm | PyTorch 2.4+（工程优化） | `F.rms_norm` 单内核替代手写 float32 归约 | GPU 上减少 kernel 数与中间张量；不改数值口径 | `modeling_fusion.RMSNorm` 已优先走融合算子，CPU 对照误差 0 |
 | CSA2 两级索引 + 跨层 KV 复用 | DeepSeek-V4.1-Flash-1214 | SWA 128 + Compressor/Indexer（top-512）+ candidate block（8×top-2048 块）；KV 源层 `[2,8,14,20]`，indexer 共享 8 层 | 官方论文：全局 KV cache 890 B/token（约 V4-Flash 的 1/4）；持久 KV 约 1/8（SWA Bounded Replay） | DSIndexer 已有；candidate block 与 FP4 KV 未实现 |
 | Hyper-Connections | DeepSeek-V4.1-1214、GLM-5.3 mHC | `hc_mult=4`、20 轮 Sinkhorn 残差流 | 改善深层残差/训练稳定性 | 未实现 |
 | 非对称 CED | DeepSeek-V4.1-1214 | prefill 激活 8B / decode 激活 16B | 长输入 Agent 负载更省算力 | QW 当前统一按 878B 激活口径，未区分阶段 |

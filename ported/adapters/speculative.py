@@ -14,10 +14,14 @@
 
 这里的 `BlockDraftHead` 是 CPU 可跑的教学版结构，不是 MiMo 权重的复刻；
 `target_layer_ids` / `extract_context_feature` / 验证逻辑与 MiMo dflash.py 同口径。
+
+另加 Hy4.1 flash / Tencent DFly2 的零 KV 草稿参考：`DFly2DraftLayer` / `DFly2Drafter`
+直接复用目标模型对应层的稀疏 KV 与 indexer top-k 位置，不维护自己的 KV cache。
 """
 
 from __future__ import annotations
 
+import math
 from typing import List, Sequence
 
 import torch
@@ -283,3 +287,99 @@ def speculative_generate(model, input_ids: torch.Tensor, max_new_tokens: int = 8
         acc, _ = speculative_decode_step(model, ids, draft)
         ids = torch.cat([ids, torch.tensor([acc[0]], device=ids.device, dtype=ids.dtype)], dim=1)
     return ids[:, : L0 + max_new_tokens]
+
+
+# ---------------------------------------------------------------------------
+# DFly2 / DFly2.1 零 KV 草稿器（Hy4.1 flash / Tencent AngelSpec）
+# ---------------------------------------------------------------------------
+
+class DFly2DraftLayer(nn.Module):
+    """DFly2 零 KV 草稿层：不保存自己的 K/V，只查询目标模型对应层的稀疏 KV。
+
+    依据 Hy4.1 flash 模型卡：
+    - KV Share：草稿层直接读目标模型对应稀疏注意力层的 KV cache；
+    - Index Share：复用目标 indexer 已选出的 top-k 位置（最多约 2K keys）；
+    - 因此每个草稿 token 的注意力成本与上下文长度无关，且草稿器没有额外 KV 内存。
+    """
+
+    def __init__(self, hidden_size: int, num_heads: int = 8, index_topk: int = 2048,
+                 intermediate_size: int | None = None):
+        super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError("hidden_size must be divisible by num_heads")
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.hidden_size // self.num_heads
+        self.index_topk = int(index_topk)
+        self.norm1 = _RMSNorm(self.hidden_size)
+        self.norm2 = _RMSNorm(self.hidden_size)
+        # 只有 Q / O 与 FFN；没有 k_proj / v_proj，也没有 KVCache 字段
+        self.q_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
+        self.o_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
+        inter = int(intermediate_size or self.hidden_size * 2)
+        self.gate_proj = nn.Linear(self.hidden_size, inter, bias=False)
+        self.up_proj = nn.Linear(self.hidden_size, inter, bias=False)
+        self.down_proj = nn.Linear(inter, self.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor, target_k: torch.Tensor, target_v: torch.Tensor,
+                target_keep: torch.Tensor | None = None) -> torch.Tensor:
+        """x: [B,K,D]；target_k/v: [B,H,S,dh]；target_keep: [B,1,1,S] 或 [B,H,K,S] bool。"""
+        b, k, _ = x.shape
+        q = self.q_proj(self.norm1(x)).view(b, k, self.num_heads, self.head_dim).transpose(1, 2)
+        if target_k.shape[0] != b or target_k.shape[1] != self.num_heads:
+            raise ValueError("target KV must be [B,H,S,dh] matching draft heads")
+        scores = torch.einsum("bhqd,bhsd->bhqs", q, target_k) / math.sqrt(self.head_dim)
+        if target_keep is not None:
+            keep = target_keep.bool()
+            if keep.shape[1] not in (1, self.num_heads):
+                raise ValueError("target_keep heads must be 1 or num_heads")
+            scores = scores.masked_fill(~keep, float("-inf"))
+        weights = scores.softmax(dim=-1)
+        out = torch.einsum("bhqs,bhsd->bhqd", weights, target_v)
+        out = out.transpose(1, 2).reshape(b, k, self.hidden_size)
+        x = x + self.o_proj(out)
+        gate = torch.nn.functional.silu(self.gate_proj(self.norm2(x)))
+        x = x + self.down_proj(gate * self.up_proj(self.norm2(x)))
+        return x
+
+
+class DFly2Drafter(nn.Module):
+    """DFly2 / DFly2.1 参考草稿器（5 层、0.85B 量级配置可缩放；不复制任何权重）。
+
+    目标模型一次 prefill 后，每个草稿层复用对应目标层的 KV 切片与 indexer top-k 位置；
+    草稿器本身不维护 KV cache，所以 extra_kv_cache_bytes() 恒为 0。
+    """
+
+    uses_own_kv_cache = False
+
+    def __init__(self, hidden_size: int, vocab_size: int, num_layers: int = 5,
+                 num_heads: int = 8, index_topk: int = 2048,
+                 intermediate_size: int | None = None):
+        super().__init__()
+        self.num_layers = int(num_layers)
+        self.index_topk = int(index_topk)
+        self.layers = nn.ModuleList([
+            DFly2DraftLayer(hidden_size, num_heads, index_topk, intermediate_size)
+            for _ in range(self.num_layers)
+        ])
+        self.norm = _RMSNorm(hidden_size)
+        self.lm_head = nn.Linear(int(hidden_size), int(vocab_size), bias=False)
+
+    @staticmethod
+    def extra_kv_cache_bytes() -> int:
+        return 0
+
+    def forward(self, draft_hidden: torch.Tensor, target_kv: Sequence[tuple[torch.Tensor, torch.Tensor]],
+                target_keep: Sequence[torch.Tensor | None] | torch.Tensor | None = None):
+        if len(target_kv) != self.num_layers:
+            raise ValueError("target_kv must supply one (k, v) per draft layer")
+        if isinstance(target_keep, torch.Tensor) or target_keep is None:
+            keeps = [target_keep] * self.num_layers
+        else:
+            if len(target_keep) != self.num_layers:
+                raise ValueError("target_keep must supply one mask per draft layer")
+            keeps = list(target_keep)
+        x = draft_hidden
+        for layer, (k, v), keep in zip(self.layers, target_kv, keeps):
+            x = layer(x, k, v, keep)
+        return self.lm_head(self.norm(x))

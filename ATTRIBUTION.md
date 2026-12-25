@@ -8,8 +8,10 @@
 | MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 / FP4 KV（890 B/token） / 并行工具调用与 CUA Agent 轨迹 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py`、`ported/recipes/data_mix.json` |
 | Latent MoE / KDA 门控 | Kimi-K3 | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
+| Loop Transformer（中段 28 层执行两遍，存储层数不变）+ 每 4 层共享 DSA top-k + DFlash2/MTP | GLM-5.4 | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_start_layer/loop_passes`、`index_reuse_enabled`）、`ported/adapters/speculative.py` |
 | Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |
 | ViT / 音频编码器 / 模态 token 路由 / DFlash 块投机解码 | MiMo-V2.6 | MIT | `modeling_fusion.py`、`ported/adapters/data.py`、`ported/adapters/speculative.py` |
+| DFly2.1 零 KV 草稿器（复用目标稀疏 KV + indexer top-k，最多约 2K keys）+ 1:3 Sparse/SWA 交替 + LatentMoE + Engram n-gram | Hy4.1 flash（腾讯混元） | Tencent Hy License（权重）；DFly2 代码 Apache-2.0 | `ported/adapters/speculative.py`（`DFly2DraftLayer`/`DFly2Drafter`）、`modeling_fusion.py` 现有 LatentMoE/Engram/SWA 配置 |
 | head-wise gate / 滑窗 / fp32 残差 | Step-5 | StepFun Model License 1.0 | `modeling_fusion.py`、`ported/adapters/losses.py` |
 | Mamba-2 混合层 | Nemotron-3.5 | OpenMDW 1.1 | `modeling_fusion.py` |
 | 数据清洗与蒸馏配方 | Gemma-4 | Gemma Terms of Use | `ported/recipes/`、`ported/adapters/losses.py` |
@@ -35,3 +37,12 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 本仓库主体代码：Apache-2.0。
 
 `ported/vendor/` 的来源、commit 与许可见各目录 `SOURCE.md`；其中 DeepSeek、Kimi、GLM、Qwen、Step、OLMo 附有上游 LICENSE 副本。MiMo、Nemotron、Gemma 未附独立 LICENSE 文件，使用时以上游 README/模型卡为准。
+
+
+## 2026-12-25 新增：GLM-5.4 / Hy4.1 flash / DFly2 / Amazon Ergo
+
+- **GLM-5.4**（2026-12-23 开放权重）：754B 总参 / ~32B 激活、78 存储层 / 106 执行层、Loop Transformer、MLA+DSA（每 4 层共享 indexer）、MTP + DFlash2。已把 Loop 层调度与 IndexShare 复用开关加进 `modeling_fusion.py`，不替换 Kimi-K3.1 Pro 的综合上限归属。
+- **Hy4.1 flash**（2026-12-24 开放权重，Tencent Hy License）：220B（含 64B Engram）/12B 激活、1:3 Sparse/SWA、LatentMoE、内置 0.85B 五层 DFly2.1 零 KV 草稿器。已加 `DFly2Drafter` 参考实现。
+- **Tencent DFly2 / AngelSpec**（Apache-2.0）：训练/推理代码开源；草稿权重按目标模型发布，未复制权重。
+- **Amazon Ergo**（2026-12-01 开放权重，AA 38）：部分编码基准强于 Kimi K3.1 Pro（AI SWE 65.4 vs 58.6），综合仍低于 Kimi（43）与 1214；暂未加入代码。
+- 逐项对比、许可与来源见 [`ported/RESCREEN_OPEN_MODELS_2026-12-25.md`](ported/RESCREEN_OPEN_MODELS_2026-12-25.md)。未下载任何新模型权重到仓库，也未改 `ported/vendor/` 的 9 家参考副本。

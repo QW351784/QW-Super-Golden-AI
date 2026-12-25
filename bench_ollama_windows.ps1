@@ -3,6 +3,8 @@ param(
   [string]$BaseUrl = "http://127.0.0.1:11434",
   [int]$DecodeTokens = 32,
   [int]$PrefixRepeats = 80,
+  [int]$Rounds = 3,
+  [int]$WarmupRuns = 1,
   [string]$OutFile = "ollama_perf_report.json"
 )
 
@@ -46,13 +48,36 @@ function Get-GpuMemMiB {
   return $null
 }
 
+function Get-Median {
+  param([double[]]$Values)
+  if (-not $Values -or $Values.Count -eq 0) { return 0.0 }
+  $s = @($Values | Sort-Object)
+  $mid = [int][math]::Floor($s.Count / 2)
+  if ($s.Count % 2 -eq 1) { return [double]$s[$mid] }
+  return ([double]$s[$mid - 1] + [double]$s[$mid]) / 2.0
+}
+
 Write-Host "Benchmark model: $ModelName  (same 7.89GB VRAM / 10.234GB RAM budget)"
 $gpuBefore = Get-GpuMemMiB
 Write-Host "1/4 cold load + tiny output ..."
 $cold = Invoke-OllamaGenerate -Prompt "Reply only: OK" -NumPredict 1
 
-Write-Host "2/4 warm decode ($DecodeTokens tokens) ..."
-$warm = Invoke-OllamaGenerate -Prompt "Write a concise numbered list explaining local LLM inference." -NumPredict $DecodeTokens
+Write-Host "2/4 warm decode ($DecodeTokens tokens, warmup=$WarmupRuns, rounds=$Rounds) ..."
+for ($i = 0; $i -lt $WarmupRuns; $i++) {
+  $null = Invoke-OllamaGenerate -Prompt "Write a concise numbered list explaining local LLM inference." -NumPredict $DecodeTokens
+}
+$warmSamples = @()
+for ($i = 0; $i -lt $Rounds; $i++) {
+  $warmSamples += Invoke-OllamaGenerate -Prompt "Write a concise numbered list explaining local LLM inference." -NumPredict $DecodeTokens
+}
+$warm = [PSCustomObject]@{
+  decode_tok_s = [math]::Round((Get-Median @($warmSamples | ForEach-Object { [double]$_.decode_tok_s })), 2)
+  sec_per_1k_output = [math]::Round((Get-Median @($warmSamples | ForEach-Object { [double]$_.sec_per_1k_output })), 3)
+  decode_tokens = [int]$warmSamples[-1].decode_tokens
+  decode_s = [math]::Round((Get-Median @($warmSamples | ForEach-Object { [double]$_.decode_s })), 3)
+  samples = $Rounds
+  samples_tok_s = @($warmSamples | ForEach-Object { $_.decode_tok_s })
+}
 
 $prefix = ("The quick brown fox jumps over the lazy dog. " * $PrefixRepeats)
 Write-Host "3/4 long-prefix prefill (first request) ..."

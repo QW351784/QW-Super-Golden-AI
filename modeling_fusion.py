@@ -82,6 +82,13 @@ class FusionConfig:
     index_n_heads: int = 8
     index_head_dim: int = 128
     index_shared_every: int = 4
+    # GLM-5.4：每 index_shared_every 个 MLA 层做一次完整 indexer，其余层复用其 top-k 选择
+    index_reuse_enabled: bool = False
+    # GLM-5.4 Loop Transformer：中段 [loop_start_layer, loop_end_layer) 共享权重重复执行
+    # loop_passes=1 表示不循环；loop_passes=2 表示该段执行两遍（存储层数不变）
+    loop_start_layer: int = -1
+    loop_end_layer: int = -1
+    loop_passes: int = 1
     attention_sink: bool = True
     head_wise_gate: bool = True
     partial_rotary_factor: float = 0.333
@@ -124,6 +131,25 @@ class FusionConfig:
             self.attn_types = default_attn_types(self.num_hidden_layers)
         if self.moe_layers is None:
             self.moe_layers = [i >= self.first_k_dense_replace for i in range(self.num_hidden_layers)]
+        if self.loop_passes < 1:
+            raise ValueError("loop_passes must be >= 1")
+        if self.loop_passes > 1:
+            if not (0 <= self.loop_start_layer < self.loop_end_layer <= self.num_hidden_layers):
+                raise ValueError("loop layers must satisfy 0 <= start < end <= num_hidden_layers")
+        if self.index_shared_every < 1:
+            raise ValueError("index_shared_every must be >= 1")
+
+    def execution_schedule(self) -> List[int]:
+        """返回一次前向实际执行的层号序列；Loop Transformer 只重复执行中段权重。"""
+        n = self.num_hidden_layers
+        if self.loop_passes == 1:
+            return list(range(n))
+        start, end = self.loop_start_layer, self.loop_end_layer
+        return (
+            list(range(0, start))
+            + list(range(start, end)) * self.loop_passes
+            + list(range(end, n))
+        )
 
     @classmethod
     def from_json(cls, path: str) -> "FusionConfig":
@@ -222,6 +248,10 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
+        # PyTorch 2.4+ 的融合 RMSNorm：仅 CUDA 走单内核；CPU 保持原手写路径，避免小张量分发开销
+        if x.is_cuda and hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+            return F.rms_norm(x, (x.shape[-1],), w, self.eps)
         dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -360,7 +390,8 @@ class MLAttention(nn.Module):
             bias = bias.expand(b, h, t, k_len)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
 
-    def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0, **kwargs):
+    def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
+                reuse_sparse: Optional[torch.Tensor] = None, **kwargs):
         b, t, _ = x.shape
         q = self.q_b_proj(self.q_a_proj(x)).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         kv_a = self.kv_a_proj(x)
@@ -394,22 +425,32 @@ class MLAttention(nn.Module):
         if mask is not None:
             m = mask if mask.dim() == 4 else mask[:, None, None, :]
             keep = keep & m.bool()
+        self._last_reuse_mask = None
         if self.indexer is not None:
-            if past is not None and "k" in past:
+            if reuse_sparse is not None:
+                # GLM-5.4 IndexShare：后续层直接复用前一个完整 indexer 的 top-k 位置
+                keep = keep & reuse_sparse.bool()
+            elif past is not None and "k" in past:
                 idx_k_new = self.indexer.k_proj(x)
                 idx_k_all = torch.cat([past["idx_k"], idx_k_new], dim=1)
                 sparse = self.indexer.step_keep(x, idx_k_all, keep, position_offset)
-                keep = keep & sparse.any(dim=1, keepdim=True)
+                reuse = sparse.any(dim=1, keepdim=True)
+                keep = keep & reuse
+                self._last_reuse_mask = reuse
                 past["idx_k"] = idx_k_all
             elif t > 1:
                 # 索引器只在因果+滑窗允许的位置里选 top-k（与增量解码的 step_keep 同口径）
                 sparse, idx_k = self.indexer(x, keep, return_k=True)
                 # 索引器头数与查询头数解耦：取并集后广播到所有查询头
-                keep = keep & sparse.any(dim=1, keepdim=True)
+                reuse = sparse.any(dim=1, keepdim=True)
+                keep = keep & reuse
+                self._last_reuse_mask = reuse
                 if past is not None:
                     past["idx_k"] = idx_k
             elif past is not None:
                 past["idx_k"] = self.indexer.k_proj(x)
+                # 首 token 只有 1 个可见位置，后续复用层直接沿用当前因果/窗口 mask
+                self._last_reuse_mask = keep
         if past is not None:
             past["k"] = k_all
             past["v"] = v_all
@@ -680,12 +721,13 @@ class FusionBlock(nn.Module):
         self.engram = Engram(cfg) if layer_idx in cfg.engram_layer_ids else None
 
     def forward(self, x, cos=None, sin=None, mask=None, input_ids=None, past=None,
-                past_ids=None, position_offset: int = 0, **kwargs):
+                past_ids=None, position_offset: int = 0, reuse_sparse=None, **kwargs):
         if self.engram is not None and input_ids is not None:
             x = x + self.engram(input_ids, past_ids=past_ids)
         if self.attn_type == "mla":
             x = x + self.attn(self.norm1(x), cos=cos, sin=sin, mask=mask,
-                              past=past, position_offset=position_offset)
+                              past=past, position_offset=position_offset,
+                              reuse_sparse=reuse_sparse)
         else:
             x = x + self.attn(self.norm1(x), past=past)
         x = x + self.moe(self.norm2(x))
@@ -855,7 +897,7 @@ class FusionModel(nn.Module):
         **kwargs,
     ):
         cache = past_key_values if past_key_values is not None else (
-            KVCache(len(self.layers)) if use_cache else None
+            KVCache(len(self.cfg.execution_schedule())) if use_cache else None
         )
         if cache is not None:
             if input_ids is None:
@@ -878,10 +920,24 @@ class FusionModel(nn.Module):
             pos = position_ids
         cos, sin = self.rotary(pos)
         past_ids = cache.last_ids if (cache is not None and seen > 0) else None
-        for i, layer in enumerate(self.layers):
-            layer_past = cache.layers[i] if cache is not None else None
+        schedule = self.cfg.execution_schedule()
+        mla_seen = 0
+        last_reuse = None
+        for exec_idx, layer_idx in enumerate(schedule):
+            layer = self.layers[layer_idx]
+            layer_past = cache.layers[exec_idx] if cache is not None else None
+            reuse_sparse = None
+            is_shared_anchor = False
+            if self.cfg.index_reuse_enabled and layer.attn_type == "mla":
+                is_shared_anchor = (mla_seen % self.cfg.index_shared_every == 0)
+                if not is_shared_anchor and last_reuse is not None:
+                    reuse_sparse = last_reuse
+                mla_seen += 1
             x = layer(x, cos=cos, sin=sin, mask=attention_mask, input_ids=input_ids,
-                      past=layer_past, past_ids=past_ids, position_offset=seen)
+                      past=layer_past, past_ids=past_ids, position_offset=seen,
+                      reuse_sparse=reuse_sparse)
+            if is_shared_anchor:
+                last_reuse = getattr(layer.attn, "_last_reuse_mask", None)
 
         if cache is not None:
             cache.seen = seen + t
@@ -937,7 +993,7 @@ class FusionModel(nn.Module):
         self.eval()
         try:
             ids = input_ids
-            cache = KVCache(len(self.layers)) if use_cache else None
+            cache = KVCache(len(self.cfg.execution_schedule())) if use_cache else None
             for _ in range(max_new_tokens):
                 step_ids = ids if (cache is None or cache.seen == 0) else ids[:, -1:]
                 out = self.forward(input_ids=step_ids, past_key_values=cache, use_cache=use_cache)

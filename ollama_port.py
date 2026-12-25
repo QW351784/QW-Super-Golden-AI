@@ -242,6 +242,7 @@ def runtime_env() -> dict:
         "OLLAMA_GPU_OVERHEAD": str(int(GPU_RESERVE_GB * 1e9)),  # 700,000,000B = 0.70GB 预留
         "OLLAMA_IGPU_ENABLE": "0",  # 只走 RTX 4060，不把层拆给集显
         "OLLAMA_GPU_KV_CACHE_TYPE": GPU_KV_CACHE_TYPE,  # 混合KV补丁读取：GPU q8_0 / CPU f16
+        "CUDA_MODULE_LOADING": "LAZY",  # 缩短启动/预热；预热后内核驻留，不改稳态显存
     }
 
 
@@ -266,7 +267,12 @@ def performance_plan() -> dict:
         "high_priority_after_warmup": True,
         "physical_core_affinity": True,
         "high_performance_power_plan_switch": True,
+        "cuda_module_loading_lazy": True,
+        "benchmark_median_rounds": 3,
+        "auto_apply_best_num_gpu": True,
+        "fused_rms_norm": True,
         "num_gpu_auto_tune_script": "tune_ollama_windows.ps1",
+        "benchmark_script": "bench_ollama_windows.ps1",
     }
 
 
