@@ -29,6 +29,7 @@ from ported.adapters import (
     DSparkMarkovHead,
     DFly2Drafter,
     DFly2DraftLayer,
+    HyMemoryLite,
     build_dspark_draft_ids,
     build_target_layer_ids,
     extract_context_feature,
@@ -184,6 +185,44 @@ class TestOpenModelMechanisms(unittest.TestCase):
         self.assertTrue(torch.isfinite(out["logits"]).all())
         # 4 个 MLA 层共享一次完整 indexer，后 3 层复用同一个 top-k mask
         self.assertEqual(len(calls), 1)
+
+    def test_hy4_1_flash_swa_layers_and_mtp(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 4
+        cfg.moe_layers = [True] * 4
+        cfg.attn_types = ["swa", "swa", "swa", "mla"]
+        cfg.swa_window = 8
+        cfg.sliding_window = 64
+        model = FusionModel(cfg)
+        self.assertEqual(model.layers[0].attn.window, 8)
+        self.assertIsNone(model.layers[0].attn.indexer)
+        self.assertEqual(model.layers[3].attn.window, 64)
+        self.assertIsNotNone(model.layers[3].attn.indexer)
+        ids = torch.randint(0, cfg.vocab_size, (1, 8))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        self.assertEqual(tuple(out["logits"].shape), (1, 8, cfg.vocab_size))
+
+    def test_hy_memory_lite_three_scenes_and_diff_chain(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "memory.json"
+            mem = HyMemoryLite(path)
+            a = mem.add("用户喜欢喝奶茶", scene="chat", kind="L1", tags=["preference"])
+            self.assertEqual(mem.search("奶茶", scene="chat")[0].id, a.id)
+            f = mem.add("Ollama 端口 11434", scene="working", kind="fact")
+            f2 = mem.update(f.id, "Ollama 端口改为 8080")
+            self.assertEqual((f2.version, f2.parent_id), (2, f.id))
+            c1 = mem.add("修改 ollama_port.py 的 GPU KV 类型", scene="coding",
+                         kind="fact", metadata={"file": "ollama_port.py"})
+            c2 = mem.update(c1.id, "GPU KV 改为 q8_0")
+            c3 = mem.update(c2.id, "加入 GPU q8_0 / RAM f16 混合 KV")
+            chain = mem.diff_chain(c3.id)
+            self.assertEqual([x.id for x in chain], [c1.id, c2.id, c3.id])
+            self.assertEqual([x.version for x in chain], [1, 2, 3])
+            self.assertEqual(mem.search("q8_0", scene="coding")[0].id, c3.id)
+            reloaded = HyMemoryLite(path)
+            self.assertEqual(reloaded.stats()["total"], 6)
+            self.assertEqual(len(reloaded.diff_chain(c3.id)), 3)
 
     def test_fused_rmsnorm_matches_reference(self):
         from modeling_fusion import RMSNorm

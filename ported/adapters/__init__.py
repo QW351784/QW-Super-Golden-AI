@@ -10,6 +10,7 @@ from .losses import (
     modality_loss_weights,
 )
 from .trainer import TrainConfig, Trainer
+from .memory import HyMemoryLite, MemoryAtom
 from .speculative import (
     BlockDraftHead,
     AcceptanceTracker,
@@ -43,6 +44,8 @@ __all__ = [
     "modality_loss_weights",
     "TrainConfig",
     "Trainer",
+    "HyMemoryLite",
+    "MemoryAtom",
     "BlockDraftHead",
     "AcceptanceTracker",
     "DSparkConfidenceHead",

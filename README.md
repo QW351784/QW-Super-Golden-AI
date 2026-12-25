@@ -42,10 +42,13 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 | 来源 | 最强项（复筛后） | 在 QW 里的落点 |
 |---|---|---|
-| **DeepSeek-V4.1-Flash-1214** | 同智能成本最低 + **编码与 Agent 执行** + **端到端效率/每任务成本** + **长上下文 KV 显存** + **中文综合** | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache（890 B/token）、Engram n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机（block 5 / Markov 偏置 / 置信度头）、并行工具调用与 CUA Agent 轨迹、FP8+FP4 配方 |
-| **Kimi-K3.1 Pro** | 开源智能上限（综合智能指数；编码/Agent 执行已被 1214 接管） | Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
+| **DeepSeek-V4.1-Flash-1214** | **终端并行工具 / 科学终端 Agent** + 端到端效率/每任务成本 + **长上下文 KV 显存** + 中文综合 | MLA 低秩 KV、CSA2 两级稀疏索引（SWA 128 + top-512 + candidate block）、FP4 KV cache（890 B/token）、Engram 只读 n-gram 记忆、Hyper-Connections、aux-free MoE 路由、DSpark 块投机、并行工具调用与 CUA Agent 轨迹；**代码编辑/PR 质量不再由它独占** |
+| **Kimi-K3.1 Pro** | **开源智能上限 + 仓库级代码编辑/PR 质量** | 综合 AA 第一；Senior SWE-Bench tasteful pass@1 23.4% vs 1214 17.4%（Snorkel）、DeepSWE 77.9 > Ergo 74.2；Latent MoE（降维后进专家）、KDA 式全秩门控、超长上下文数据配比 |
 | **GLM-5.3** | 网络安全第一（1214 抢不走：ExploitBench 12% vs 0.2%） | 跨层共享索引器、安全对齐数据阶段、Agent 轨迹数据 |
 | **GLM-5.4**（2026-12-23 开放权重） | 长链推理/循环深度（AA 37，综合仍低于 Kimi K3.1 Pro 43） | **Loop Transformer**（中段 28 层执行两遍，不增权重；配置 `loop_start_layer/loop_end_layer/loop_passes`）、每 4 个 MLA 层共享一次 indexer top-k（`index_reuse_enabled`）、MTP + DFlash2 |
+| **Hy-Memory 2.0**（腾讯混元，Apache-2.0） | **可写长期记忆 / 代码记忆**（四套记忆系统宏平均 55.49 > Opus5 54.62 > 1214 53.64；代码记忆 CodeMemoryBench 64.2 / SWE-ContextBench 28.3） | `ported/adapters/memory.py` 的 `HyMemoryLite`：chat L0-L7、working fact/experience、coding diff-chain；与 Engram 只读记忆互补 |
+| **Muse Glimmer 1.5**（Meta，2026-12-18，Apache-2.0） | 单卡 1M 长上下文 / 本地编码（30B dense，DeepSWE 74.1，3×64k canary 100/100） | 3 层局部 SWA（2,048 窗口）+ 1 层全局重复 52 层的结构参考；`attn_types`/`swa_window`/`layer_windows` 可复现局部-全局配比；DFlash-2 参考；权重不合入 |
+| **Amazon Ergo**（2026-12-01 开放权重） | 最快真实 SWE / 成本档（AI SWE 65.4 vs Kimi 58.6；14.3 分钟/任务，比 Kimi 快 50%） | 速度-成本档对照来源，不替换 Kimi/1214；详见能力复筛 |
 | **Qwen4-35B** | 单卡可跑 + 1M（中文综合已被 1214 接管） | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
 | **MiMo-V2.6** | 全模态第一（视觉/音频/视频，1214 无音频无视频） | ViT + 音频编码器 + 独立模态 token 路由 |
 | **Hy4.1 flash**（2026-12-24 开放权重） | 办公/电脑操作与低成本 Agent（厂商 OSWorld 2.1 74.9%；暂无独立综合榜分） | **DFly2.1 零 KV 草稿器**（5 层 0.85B，复用目标 KV + indexer top-k，`DFly2Drafter`）、1:3 Sparse/SWA、LatentMoE、Engram n-gram |
@@ -124,6 +127,9 @@ python3 train_tiny.py
 - `ported/RESCREEN_1214.md`：1214 升级后从 Kimi / Step-5 / Nemotron / Qwen4 手里接管了哪 4 个维度、哪 4 家抢不走、证据与口径问题。
 - `ported/RESCREEN_KIMI_K3_2_FLASH_2026-12-25.md`：Kimi K3.2 Flash 复核——权重尚未开放，不替换 Kimi-K3 / K3.1 Pro，开放后再评估。
 - `ported/RESCREEN_OPEN_MODELS_2026-12-25.md`：2026-12-25 新开源复筛——GLM-5.4（Loop/IndexShare）、Hy4.1 flash + DFly2（零 KV 草稿）、Amazon Ergo；说明谁值得加、谁不整体替换。
+- `ported/RESCREEN_CAPABILITIES_2026-12-25.md`：按能力选来源——代码编辑/PR 质量归 Kimi K3.1 Pro、终端 Agent 归 DeepSeek 1214、可写长期/代码记忆归 Hy-Memory 2.0、单卡长上下文参考 Muse Glimmer 1.5；并盘点国外四巨头开放权重与更多备选。
+- `ported/recipes/hy4_1_flash_merge.json`：Hy4.1 flash 机制合入 QW 的字段映射（1:3 sparse/SWA、LatentMoE 512 选 16、Engram 4 层、DFly2.1 零 KV 草稿）。
+- `ported/adapters/memory.py`：Hy-Memory 2.0 风格的轻量长期记忆适配器（chat/working/coding diff-chain，纯标准库，Apache-2.0 灵感）。
 - `ported/LEARN_2026-12.md`：2026-12-20 开源模型学习清单，共三批——第一批谁在记忆力/推理/速度/节能上更强；第二批 18 条可借鉴设计（循环层三件套、LatentMoE、零计算专家、DFlash/DSpark/ZAYA 自投机、KV 分层、Granite Switch 路由等）；第三批工程系统与训练稳定性（DeepInfer、AgentENV、GateFloor/GroupClip、MuonClip、MXFP4 QAT、OmniSIFT、gpt-oss-safeguard 等）；文末 **§10 按「只排除需要训练的」筛除后的清单**（仅排除需重训/RL/扩词表等，其余工具、思路、权重未开模型的非训练可借鉴点全部保留）。
 - `train_qw.py`：QW 的最小训练入口，CPU 上用 `config_tiny.json` 能真跑。
 

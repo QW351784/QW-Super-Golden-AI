@@ -78,6 +78,10 @@ class FusionConfig:
     num_experts_per_tok: int = 8
     first_k_dense_replace: int = 2
     sliding_window: int = 128
+    # Hy4.1 flash 式局部 SWA 层：attn_types 可写 "swa"；不建 indexer，只保留因果+窗口掩码
+    swa_window: int = 512
+    # 可选逐层覆盖窗口（长度须等于 num_hidden_layers）；None 表示按类型用 sliding_window/swa_window
+    layer_windows: Optional[List[int]] = None
     index_topk: int = 256
     index_n_heads: int = 8
     index_head_dim: int = 128
@@ -138,6 +142,13 @@ class FusionConfig:
                 raise ValueError("loop layers must satisfy 0 <= start < end <= num_hidden_layers")
         if self.index_shared_every < 1:
             raise ValueError("index_shared_every must be >= 1")
+        if self.layer_windows is not None and len(self.layer_windows) != self.num_hidden_layers:
+            raise ValueError("layer_windows length must equal num_hidden_layers")
+
+    def window_for_layer(self, layer_idx: int) -> int:
+        if self.layer_windows is not None:
+            return int(self.layer_windows[layer_idx])
+        return int(self.swa_window if self.attn_types[layer_idx] == "swa" else self.sliding_window)
 
     def execution_schedule(self) -> List[int]:
         """返回一次前向实际执行的层号序列；Loop Transformer 只重复执行中段权重。"""
@@ -337,7 +348,8 @@ class DSIndexer(nn.Module):
 
 
 class MLAttention(nn.Module):
-    def __init__(self, cfg: FusionConfig, layer_idx: int, shared_indexer: Optional[DSIndexer]):
+    def __init__(self, cfg: FusionConfig, layer_idx: int, shared_indexer: Optional[DSIndexer],
+                 use_indexer: bool = True, window: Optional[int] = None):
         super().__init__()
         self.cfg = cfg
         self.n_heads = cfg.num_attention_heads
@@ -354,11 +366,14 @@ class MLAttention(nn.Module):
         )
         self.o_proj = nn.Linear(self.n_heads * cfg.v_head_dim, cfg.hidden_size, bias=False)
 
-        # GLM 式跨层共享：同组 MLA 层复用同一个轻量索引器
-        self.indexer = shared_indexer if shared_indexer is not None else DSIndexer(cfg)
+        # GLM 式跨层共享：同组 MLA 层复用同一个轻量索引器；swa 层不建 indexer
+        if use_indexer:
+            self.indexer = shared_indexer if shared_indexer is not None else DSIndexer(cfg)
+        else:
+            self.indexer = None
         self.sink = nn.Parameter(torch.zeros(self.n_heads)) if cfg.attention_sink else None
         self.gate = nn.Linear(cfg.hidden_size, self.n_heads, bias=False) if cfg.head_wise_gate else None
-        self.window = cfg.sliding_window
+        self.window = cfg.sliding_window if window is None else window
         self.use_sdpa = True                      # False 时走手写注意力（单测做等价对照）
 
     def _attend_manual(self, q, k, v, keep):
@@ -710,7 +725,11 @@ class FusionBlock(nn.Module):
         self.norm1 = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         self.norm2 = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         if self.attn_type == "mla":
-            self.attn = MLAttention(cfg, layer_idx, shared_indexer)
+            self.attn = MLAttention(cfg, layer_idx, shared_indexer,
+                                    use_indexer=True, window=cfg.window_for_layer(layer_idx))
+        elif self.attn_type == "swa":
+            self.attn = MLAttention(cfg, layer_idx, None,
+                                    use_indexer=False, window=cfg.window_for_layer(layer_idx))
         elif self.attn_type == "delta":
             self.attn = GatedDeltaNet(cfg)
         elif self.attn_type == "mamba":
@@ -724,7 +743,7 @@ class FusionBlock(nn.Module):
                 past_ids=None, position_offset: int = 0, reuse_sparse=None, **kwargs):
         if self.engram is not None and input_ids is not None:
             x = x + self.engram(input_ids, past_ids=past_ids)
-        if self.attn_type == "mla":
+        if self.attn_type in ("mla", "swa"):
             x = x + self.attn(self.norm1(x), cos=cos, sin=sin, mask=mask,
                               past=past, position_offset=position_offset,
                               reuse_sparse=reuse_sparse)
@@ -741,14 +760,20 @@ class FusionBlock(nn.Module):
 class MTPModule(nn.Module):
     def __init__(self, cfg: FusionConfig):
         super().__init__()
+        self.cfg = cfg
         self.norm = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         self.proj = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False)
         self.block = FusionBlock(cfg, 0, None)
+        self.rotary = RotaryEmbedding(
+            cfg.qk_rope_head_dim, cfg.max_position_embeddings, cfg.rope_theta, cfg.yarn_factor
+        )
         self.head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     def forward(self, hidden, next_emb):
         h = self.proj(torch.cat([hidden, next_emb], dim=-1))
-        h = self.block(self.norm(h))
+        t = h.shape[1]
+        cos, sin = self.rotary(torch.arange(t, device=h.device).unsqueeze(0))
+        h = self.block(self.norm(h), cos=cos, sin=sin)
         return self.head(h)
 
 

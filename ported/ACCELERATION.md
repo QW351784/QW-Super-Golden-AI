@@ -12,7 +12,7 @@
 | 稀疏索引注意力 | DeepSeek V4.1 DSA、GLM-5.3/5.4 IndexShare | top-k 选 token；GLM-5.4 每 4 个 MLA 层只跑一次完整 indexer，其余层复用其 top-k 掩码 | 每 token 只读 top-k KV；IndexShare 可省约 3/4 indexer 计算 | 已实现 DSIndexer + 4 层共享模块；`index_reuse_enabled` 开关让后 3 层复用 top-k（单测验证 4 层 MLA 只触发 1 次 indexer forward） |
 | Loop Transformer | GLM-5.4 | 78 层存储、中段 28 层执行两遍，共 106 层计算；不增加参数量 | 同参数量下提升循环深度/长链推理；代价是每 token 多约 1/3 层计算 | 已实现 `loop_start_layer/loop_end_layer/loop_passes` + `execution_schedule()`，含 KV cache 槽位；单测参数数不变、前向可用 |
 | DFly2 / DFly2.1 零 KV 草稿 | Hy4.1 flash、Tencent AngelSpec（Apache-2.0） | 5 层 0.85B 草稿器；每层复用目标模型对应稀疏注意力层的 KV 与 indexer top-k（最多约 2K keys）；不建草稿 KV | 草稿器零额外 KV 内存；每个草稿 token 注意力成本与上下文长度无关；官方口径相对 DSpark Agentic 接收长度 +10.4%、最高单项 4.2×（H20 高并发 64K SWE 吞吐 +81%） | 参考实现 `DFly2DraftLayer` / `DFly2Drafter` 已加到 `ported/adapters/speculative.py`；`extra_kv_cache_bytes()==0`，单测验证 |
-| 1:3 稀疏/SWA 交替 | Hy4.1 flash | 12 层 IndexPool 稀疏注意力 + 30 层滑窗（512 窗口）交替 | 多数层只算局部窗口，少数层做稀疏全局检索 | 现有 `attn_types` + `sliding_window` + `DSIndexer` 可组合；尚未加 Hy4 专用 1:3 调度预设 |
+| 1:3 稀疏/SWA 交替 | Hy4.1 flash、Muse Glimmer 1.5（3 局部 SWA : 1 全局） | Hy4.1：12 层 IndexPool 稀疏 + 30 层 SWA（512 窗口）；Glimmer：52 层里 39 层 SWA（2,048 窗口）+ 13 层全局 | 多数层只算局部窗口，少数层做稀疏/全局检索；30B dense 可把 1M 上下文装进 32GB 消费卡 | 已实现 `attn_type="swa"`（无 indexer）+ `swa_window` + `layer_windows` 逐层窗口；可与 `mla` 稀疏层混排；MTP layer0 为 swa/mla 的 RoPE 问题已修 |
 | 融合 RMSNorm | PyTorch 2.4+（工程优化） | `F.rms_norm` 单内核替代手写 float32 归约 | GPU 上减少 kernel 数与中间张量；不改数值口径 | `modeling_fusion.RMSNorm` 已优先走融合算子，CPU 对照误差 0 |
 | CSA2 两级索引 + 跨层 KV 复用 | DeepSeek-V4.1-Flash-1214 | SWA 128 + Compressor/Indexer（top-512）+ candidate block（8×top-2048 块）；KV 源层 `[2,8,14,20]`，indexer 共享 8 层 | 官方论文：全局 KV cache 890 B/token（约 V4-Flash 的 1/4）；持久 KV 约 1/8（SWA Bounded Replay） | DSIndexer 已有；candidate block 与 FP4 KV 未实现 |
 | Hyper-Connections | DeepSeek-V4.1-1214、GLM-5.3 mHC | `hc_mult=4`、20 轮 Sinkhorn 残差流 | 改善深层残差/训练稳定性 | 未实现 |
@@ -23,7 +23,8 @@
 | DFlash 块级投机 | MiMo V2.6 Pro | 5 层 SWA drafter，block 8，一次出 7 token | 接受长度 Coding 6.30 / Math 5.56 / Agent 4.29 | 适配器 + 配方已加 |
 | DSpark 块级投机 | DeepSeek-V4.1-Flash-1214 | 3 层 draft、block 5、noise token 128799、目标层 `[37,38,39]`、Markov rank 256 + confidence head、draft 专家 128 选 3 | 官方称 1214 用并行工具调用 + 投机缩短端到端耗时，输出长度近似不变 | 配方已加；草稿 token 构造 / Markov 偏置 / 置信度头已搬进 `speculative.py` |
 | 模态 token 压缩 | MiMo V2.6 | 音频 25Hz→6.25Hz（4 帧 1 patch）；视觉 2×2 merge | 音频/视频序列缩短 4 倍 | 视觉有 2×2 merge，音频暂未实现 4 帧 patch |
-| Engram n-gram 查表 | DeepSeek V4.1 | n-gram 记忆查表代替部分计算 | 降低 MoE 激活开销 | 已实现 Engram |
+| Engram n-gram 查表 | DeepSeek V4.1、Hy4.1 flash | n-gram 记忆查表代替部分计算；Hy4.1 用 64B bigram/trigram 参数、4 层（1/11/21/31） | 降低 MoE 激活开销；QW 静态容量 20M×8×256 最大 | 已实现 Engram；Hy4 的 4 层/512 专家 top-16/Latent 1536 均可配置，映射见 `recipes/hy4_1_flash_merge.json` |
+| 可写长期/代码记忆（外挂） | Hy-Memory 2.0（Apache-2.0） | 聊天 L0-L7 分层、工作 fact/experience、代码 diff-chain；模型+框架+App 三层开源 | 四套记忆系统宏平均 55.49 > Opus5 54.62 > 1214 53.64；CodeMemoryBench 64.2%、SWE-ContextBench 28.3% | 已加 `ported/adapters/memory.py` 的 `HyMemoryLite`（纯标准库，三场景、搜索、版本链、JSON 持久化）；不重训模型 |
 | FP8 权重与激活 | DeepSeek V4.1、MiMo V2.6 | FP8 训练；MoE 专家选择性 FP4 | Blackwell NVFP4 让 DeepInfra 成本 20c→5c/M | 已落 CPU 数值验证工具 `adapters/fp8_validation.py`；GPU kernel 待接 TransformerEngine / DeepGEMM |
 | mHC 超连接 | GLM-5.3-Flash | 流形约束超连接 | 官方称提升 scaling 效率 | 未实现 |
 | head-wise gate / token 预算 | Step-5 | 每个 head 门控 + 稀疏预算 | 同智能更省 token | 配置有 gate，代码简化 |

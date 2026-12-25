@@ -1,31 +1,100 @@
 {
-  "note": "起始配比模板，不是九家官方原值；按实际语料评测再调。",
+  "note": "起始配比模板，不是各家官方原值；按实际语料评测再调。能力来源见 capability_sourcing_2026_12_25 与 ported/RESCREEN_CAPABILITIES_2026-12-25.md。",
   "stages": [
     {
       "name": "general_pretrain",
       "tokens": "8T",
       "seq_len": 8192,
-      "mix": {"web_clean": 0.52, "code": 0.20, "math": 0.14, "multilingual": 0.10, "books_papers": 0.04}
+      "mix": {
+        "web_clean": 0.52,
+        "code": 0.2,
+        "math": 0.14,
+        "multilingual": 0.1,
+        "books_papers": 0.04
+      }
     },
     {
       "name": "reasoning_anneal",
       "tokens": "3T",
       "seq_len": 32768,
-      "mix": {"web_clean": 0.35, "code": 0.25, "math": 0.22, "multilingual": 0.08, "books_papers": 0.10}
+      "mix": {
+        "web_clean": 0.35,
+        "code": 0.25,
+        "math": 0.22,
+        "multilingual": 0.08,
+        "books_papers": 0.1
+      }
     },
     {
       "name": "long_context",
       "tokens": "2T",
       "seq_len": 131072,
-      "mix": {"long_docs": 0.45, "code_repos": 0.25, "papers": 0.20, "multilingual": 0.10}
+      "mix": {
+        "long_docs": 0.45,
+        "code_repos": 0.25,
+        "papers": 0.2,
+        "multilingual": 0.1
+      }
     },
     {
       "name": "sft_agent_safety",
       "tokens": "1T",
       "seq_len": 32768,
-      "mix": {"agent_trajectories": 0.35, "code_repair": 0.20, "tool_use": 0.15, "safety": 0.10, "general_sft": 0.20}
+      "mix": {
+        "agent_trajectories": 0.35,
+        "code_repair": 0.2,
+        "tool_use": 0.15,
+        "safety": 0.1,
+        "general_sft": 0.2
+      }
     }
   ],
-  "dedup": {"exact": true, "minhash": true, "ngram_overlap_threshold": 0.8},
-  "quality_filter": {"min_chars": 200, "max_rep_ratio": 0.3, "language_id_min_conf": 0.9}
+  "dedup": {
+    "exact": true,
+    "minhash": true,
+    "ngram_overlap_threshold": 0.8
+  },
+  "quality_filter": {
+    "min_chars": 200,
+    "max_rep_ratio": 0.3,
+    "language_id_min_conf": 0.9
+  },
+  "capability_sourcing_2026_12_25": {
+    "code_edit_pr_quality": {
+      "source": "Kimi K3.1 Pro",
+      "basis": "Senior SWE-Bench tasteful 23.4% vs 1214 17.4%; DeepSWE 77.9"
+    },
+    "terminal_parallel_agent": {
+      "source": "DeepSeek V4.1-Flash-1214",
+      "basis": "SWE-sweep 13.1 vs 2.9; TB-Science 46.5 vs 38.1; OSWorld 83.3 vs 79.6; parallel tool calls"
+    },
+    "fast_sw_e_cost_tier": {
+      "source": "Amazon Ergo",
+      "basis": "AI SWE 65.4 vs Kimi 58.6; 14.3 min/task, 50% faster than Kimi; DeepSWE 74.2"
+    },
+    "writable_long_term_and_code_memory": {
+      "source": "Hy-Memory 2.0 (Apache-2.0)",
+      "basis": "four-system macro 55.49 > Opus5 54.62 > 1214 53.64; CodeMemoryBench 64.2 / SWE-ContextBench 28.3"
+    },
+    "static_ngram_memory": {
+      "source": "DeepSeek 1214 Engram",
+      "basis": "QW 20M x 8 x 256; kept for in-model read-only memory"
+    },
+    "long_context_kv_efficiency": {
+      "source": "DeepSeek 1214 + Muse Glimmer 1.5",
+      "basis": "1214 FP4 KV 890 B/token; Glimmer 3 local SWA + 1 global, 1M on 32GB"
+    },
+    "loop_depth": {
+      "source": "GLM-5.4",
+      "basis": "28 middle layers executed twice, params unchanged"
+    },
+    "zero_kv_speculative": {
+      "source": "Hy4.1 flash / DFly2.1 (Apache-2.0 code)",
+      "basis": "5-layer 0.85B drafter reuses target KV/indexer, 0 draft KV"
+    },
+    "multimodal": {
+      "source": "MiMo-V2.6 + Gemma 4 + Muse Glimmer 1.5",
+      "basis": "MiMo audio; Gemma 4 text/image/video/audio; Glimmer image/video"
+    }
+  }
 }

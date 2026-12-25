@@ -6,12 +6,15 @@
 | 机制 | 来源 | 上游许可 | 本仓库落点 |
 |---|---|---|---|
 | MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 / FP4 KV（890 B/token） / 并行工具调用与 CUA Agent 轨迹 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py`、`ported/recipes/data_mix.json` |
-| Latent MoE / KDA 门控 | Kimi-K3 | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/` |
+| Latent MoE / KDA 门控 + 仓库级代码编辑/PR 质量 | Kimi-K3 / Kimi-K3.1 Pro | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/`、`ported/vendor/Kimi-K3` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Loop Transformer（中段 28 层执行两遍，存储层数不变）+ 每 4 层共享 DSA top-k + DFlash2/MTP | GLM-5.4 | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_start_layer/loop_passes`、`index_reuse_enabled`）、`ported/adapters/speculative.py` |
 | Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |
 | ViT / 音频编码器 / 模态 token 路由 / DFlash 块投机解码 | MiMo-V2.6 | MIT | `modeling_fusion.py`、`ported/adapters/data.py`、`ported/adapters/speculative.py` |
-| DFly2.1 零 KV 草稿器（复用目标稀疏 KV + indexer top-k，最多约 2K keys）+ 1:3 Sparse/SWA 交替 + LatentMoE + Engram n-gram | Hy4.1 flash（腾讯混元） | Tencent Hy License（权重）；DFly2 代码 Apache-2.0 | `ported/adapters/speculative.py`（`DFly2DraftLayer`/`DFly2Drafter`）、`modeling_fusion.py` 现有 LatentMoE/Engram/SWA 配置 |
+| DFly2.1 零 KV 草稿器（复用目标稀疏 KV + indexer top-k，最多约 2K keys）+ 1:3 Sparse/SWA 交替 + LatentMoE + Engram n-gram | Hy4.1 flash（腾讯混元） | Tencent Hy License（权重）；DFly2 代码 Apache-2.0 | `ported/adapters/speculative.py`（`DFly2DraftLayer`/`DFly2Drafter`）、`modeling_fusion.py`（`swa` 层/`swa_window`/`layer_windows`）、`ported/recipes/hy4_1_flash_merge.json` |
+| 可写长期记忆：chat L0-L7 / working fact+experience / coding diff-chain | Hy-Memory 2.0（腾讯混元） | Apache-2.0 | `ported/adapters/memory.py`（`HyMemoryLite`） |
+| 1M 长上下文 3 局部 SWA（2,048 窗口）+ 1 全局层、DFlash-2 草稿、30B dense 本地编码 | Muse Glimmer 1.5（Meta） | Apache-2.0 | 结构参考：`modeling_fusion.py` 的 `swa`/`layer_windows`、`ported/RESCREEN_CAPABILITIES_2026-12-25.md`；未复制权重 |
+| 速度/成本档真实 SWE 对照 | Amazon Ergo | 见上游模型卡 | 只记录于能力复筛，未复制权重/源码 |
 | head-wise gate / 滑窗 / fp32 残差 | Step-5 | StepFun Model License 1.0 | `modeling_fusion.py`、`ported/adapters/losses.py` |
 | Mamba-2 混合层 | Nemotron-3.5 | OpenMDW 1.1 | `modeling_fusion.py` |
 | 数据清洗与蒸馏配方 | Gemma-4 | Gemma Terms of Use | `ported/recipes/`、`ported/adapters/losses.py` |
@@ -46,3 +49,11 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 - **Tencent DFly2 / AngelSpec**（Apache-2.0）：训练/推理代码开源；草稿权重按目标模型发布，未复制权重。
 - **Amazon Ergo**（2026-12-01 开放权重，AA 38）：部分编码基准强于 Kimi K3.1 Pro（AI SWE 65.4 vs 58.6），综合仍低于 Kimi（43）与 1214；暂未加入代码。
 - 逐项对比、许可与来源见 [`ported/RESCREEN_OPEN_MODELS_2026-12-25.md`](ported/RESCREEN_OPEN_MODELS_2026-12-25.md)。未下载任何新模型权重到仓库，也未改 `ported/vendor/` 的 9 家参考副本。
+
+
+## 2026-12-25：按能力 sourcing（不再是单一综合榜绑死）
+
+- 代码编辑/PR 质量：Kimi K3.1 Pro（Senior SWE-Bench tasteful 23.4% vs 1214 17.4%；DeepSWE 77.9）；终端并行工具/OSWorld/科学终端仍归 DeepSeek 1214。
+- 可写长期/代码记忆：Hy-Memory 2.0（Apache-2.0，四记忆系统宏平均 55.49），QW 已加轻量适配器 `HyMemoryLite`；Engram 保留做模型内只读记忆。
+- Hy4.1 flash：1:3 sparse/SWA、SWA 窗口、512 专家 top-16、Engram 4 层、DFly2.1 零 KV 草稿，机制合入见 `ported/recipes/hy4_1_flash_merge.json`。
+- 国外四巨头：OpenAI gpt-oss（Apache-2.0，非第一梯队）、Google Gemma 4（已有）、Anthropic 无开放权重、Meta Muse Spark Open / Muse Glimmer 1.5（Glimmer 结构参考）；详见 [`ported/RESCREEN_CAPABILITIES_2026-12-25.md`](ported/RESCREEN_CAPABILITIES_2026-12-25.md)。

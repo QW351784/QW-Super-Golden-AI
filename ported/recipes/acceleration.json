@@ -281,6 +281,34 @@
       ],
       "qw_status": "implemented",
       "note": "bench 脚本预热+多轮取中位数；tune 脚本 -ApplyBest 自动写回最快且满足显存窗口的 num_gpu 并重建模型"
+    },
+    {
+      "name": "hy4_1_swa_sparse_hybrid",
+      "layer": "architecture",
+      "source": [
+        "Hy4.1 flash",
+        "Muse Glimmer 1.5"
+      ],
+      "qw_status": "implemented",
+      "note": "attn_type=\"swa\"（无 indexer）+ swa_window=512 + layer_windows 逐层覆盖；可与 mla 稀疏层按比例混排；MTP RoPE 修复"
+    },
+    {
+      "name": "hy_memory_2_external_memory",
+      "layer": "agent_memory",
+      "source": [
+        "Hy-Memory 2.0（腾讯混元，Apache-2.0）"
+      ],
+      "qw_status": "reference_implemented",
+      "note": "ported/adapters/memory.py 的 HyMemoryLite：chat L0-L7 / working fact+experience / coding parent-version diff-chain；四系统宏平均 55.49%"
+    },
+    {
+      "name": "muse_glimmer_local_global_schedule",
+      "layer": "architecture",
+      "source": [
+        "Muse Glimmer 1.5（Meta，Apache-2.0）"
+      ],
+      "qw_status": "config_supported",
+      "note": "39 层局部 SWA（2,048 窗口）+ 13 层全局，52 层；QW 用 layer_windows 可配任意局部/全局比例"
     }
   ]
 }
