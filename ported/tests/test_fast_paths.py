@@ -105,6 +105,18 @@ class TestFastPaths(unittest.TestCase):
         self.assertEqual(layer_cache["k"].shape[2], 6)
         self.assertEqual(layer_cache["idx_k"].shape[1], 6)
 
+    def test_inference_inplace_matches_grad_enabled_reference(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 24))
+        with torch.no_grad():
+            fast = model(input_ids=ids)["logits"]
+        with torch.enable_grad():
+            ref = model(input_ids=ids)["logits"]
+        self.assertTrue(torch.isfinite(fast).all())
+        self.assertLess((fast - ref).abs().max().item(), 1e-5)
+
     def test_mamba2_chunked_scan_matches_loop(self):
         cfg = tiny_cfg()
         blk = Mamba2Block(cfg).eval()

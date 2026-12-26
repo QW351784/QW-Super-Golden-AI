@@ -343,15 +343,15 @@ def chunked_mamba2_scan(
     块内用 cumulative product / sum 一次算完，块间只传 state。
     """
     b, t, h, p = xc.shape
-    a = torch.exp(dt * A.view(1, 1, h))                  # [B,T,H]
-    b_term = dt.unsqueeze(-1) * xc                       # [B,T,H,P]
     state = xc.new_zeros(b, h, p)
-    # 预分配输出并逐块写入，避免 list 累积后再 cat 产生整份输出的二次拷贝与峰值翻倍
+    # 预分配输出并逐块写入，避免 list 累积后再 cat 的整份输出二次拷贝与峰值翻倍；
+    # a/b_term 也在块内即时计算，避免再额外保留 [B,T,H,P] 与 [B,T,H] 的全长中间量。
     y = xc.new_empty(b, t, h, p)
     for start in range(0, t, chunk_size):
         end = min(start + chunk_size, t)
-        a_c = a[:, start:end]
-        b_c = b_term[:, start:end]
+        dt_c = dt[:, start:end]
+        a_c = torch.exp(dt_c * A.view(1, 1, h))
+        b_c = dt_c.unsqueeze(-1) * xc[:, start:end]
         P = torch.cumprod(a_c, dim=1)                    # [B,C,H]
         s = torch.cumsum(b_c / P.unsqueeze(-1), dim=1)   # [B,C,H,P]
         st = P.unsqueeze(-1) * (state.unsqueeze(1) + s)  # [B,C,H,P]
@@ -645,6 +645,8 @@ class MLAttention(nn.Module):
         k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
         k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
         v = v.transpose(1, 2)
+        # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
+        del kv_a, kv_c, k_rope, k_nope, kv
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
@@ -654,6 +656,8 @@ class MLAttention(nn.Module):
         if self.use_rope:
             q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
             k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
+        # 删除旧 q/k 的切片视图，否则 rope 新建 q/k 后旧张量会一直被视图引用到函数结束
+        del q_rot, q_pass, k_rot, k_pass
         # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
         # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算。
@@ -1060,15 +1064,23 @@ class Mamba2Block(nn.Module):
             else:
                 y4, state = self._scan_loop(xc, dt, A, Cc, past["state"])
             y = y4.reshape(b, t, self.d_inner)
+            del y4
         else:
             y4, state = chunked_mamba2_scan(xc, dt, A, Cc, self.D)
             if not torch.isfinite(y4).all():
                 state0 = xc.new_zeros(b, self.h, self.p)
                 y4, state = self._scan_loop(xc, dt, A, Cc, state0)
             y = y4.reshape(b, t, self.d_inner)
+            del y4
         if past is not None:
             past["state"] = state
-        y = self.norm(y) * F.silu(z)
+        y = self.norm(y)
+        # 推理时原地乘门控，避免再分配一份同形状 [B,T,d_inner] 结果；训练保留 out-of-place
+        gate = F.silu(z)
+        if torch.is_grad_enabled():
+            y = y * gate
+        else:
+            y.mul_(gate)
         return self.out_proj(y)
 
 
@@ -1096,7 +1108,12 @@ class Expert(nn.Module):
         gate = F.silu(self.w1(x))
         if self.gate_floor:
             gate = gate + self.gate_floor
-        return self.w2(gate * self.w3(x))
+        w3x = self.w3(x)
+        # 推理时把乘法写回 gate，峰值为 2 份中间量而不是 3 份；训练保持 autograd 安全路径
+        if torch.is_grad_enabled():
+            return self.w2(gate * w3x)
+        gate.mul_(w3x)
+        return self.w2(gate)
 
 
 class MoE(nn.Module):
@@ -1122,14 +1139,30 @@ class MoE(nn.Module):
 
     def forward(self, x, **kwargs):
         b, t, d = x.shape
-        logits = torch.sigmoid(self.router(x)) + self.router_bias
+        if torch.is_grad_enabled():
+            logits = torch.sigmoid(self.router(x)) + self.router_bias
+        else:
+            # 推理原地 sigmoid/add，少一份 [B,T,E] 路由 logits 拷贝
+            logits = self.router(x)
+            logits.sigmoid_()
+            logits.add_(self.router_bias)
         w, idx = logits.topk(self.k, dim=-1)
-        w = w / w.sum(-1, keepdim=True)
+        del logits  # 路由 logits [B,T,E] 不再需要，先释放再分配 latent/专家中间量
+        if torch.is_grad_enabled():
+            w = w / w.sum(-1, keepdim=True)
+        else:
+            w.div_(w.sum(-1, keepdim=True))
         n_tok = b * t
         z = self.down(x).reshape(n_tok, self.down.out_features)
         out = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
+        del z
         out = self.up(out).reshape(b, t, d)
-        return out + self.shared(x)
+        shared = self.shared(x)
+        # 推理时把 shared 结果原地加进输出，省一份 [B,T,d] 峰值结果；训练保留 out-of-place
+        if not torch.is_grad_enabled() and out.dtype == shared.dtype:
+            out.add_(shared)
+            return out
+        return out + shared
 
     def _dispatch_grouped(self, z, flat_idx, flat_w, n_tok):
         """按专家 ID 排序后分组计算：只遍历本 batch 命中的专家，不再对 1044 个专家逐位比较。
@@ -1151,7 +1184,13 @@ class MoE(nn.Module):
             y = self.experts[e](z[tok])
             if self.expert_norm:
                 y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6) * self.expert_scale[e]
-            out.index_add_(0, tok, y * sorted_w[sl].unsqueeze(-1))
+            sw = sorted_w[sl].unsqueeze(-1)
+            # 推理时原地乘路由权重，少一份 [c,latent] 中间拷贝
+            if not torch.is_grad_enabled() and y.dtype == sw.dtype:
+                y.mul_(sw)
+            else:
+                y = y * sw
+            out.index_add_(0, tok, y)
             start += c
         return out
 
@@ -1289,7 +1328,12 @@ class FusionBlock(nn.Module):
                               reuse_sparse=reuse_sparse)
         else:
             x = x + self.attn(self.norm1(x), past=past)
-        x = x + self.moe(self.norm2(x))
+        moe_out = self.moe(self.norm2(x))
+        # 此处的 x 已是第一段残差的新张量，可原地累加 mlp 输出；省一份 [B,T,H] 峰值结果
+        if not torch.is_grad_enabled() and x.dtype == moe_out.dtype:
+            x.add_(moe_out)
+            return x
+        x = x + moe_out
         return x
 
 

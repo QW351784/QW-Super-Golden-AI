@@ -78,6 +78,17 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R9 已落地（同能力、零接口变化；只降 prefill/推理峰值内存与拷贝）
+
+> KV cache 保持 R8 的完整历史语义与形状，未做任何裁剪、改写或缓存口径变化；R9 只释放临时张量、复用原地预算并消除重复分配，所有数值/梯度与 R8 逐位一致（对照误差 0）。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R9-1 | Mamba-2 块内即时计算 a/b_term | `chunked_mamba2_scan` 把 `a_c = exp(dt_c*A)` 与 `b_c = dt_c*xc_c` 移到 chunk 循环内，不再先分配整段 `[B,T,H]` 与 `[B,T,H,P]` 中间量 | 默认 24 个 Mamba-2 层、170,929 上下文按 fp16 计，单层不再保留一份 **5.21 GiB** 的 `b_term` 全程中间量；输出/state 与 R8 误差 **0**，T=2048 微基准速度约 1.09× |
+| R9-2 | MLA 及时释放投影/旧 QK 视图 | `MLAttention.forward` 在构造 k/v 后 `del kv_a/kv_c/k_rope/k_nope/kv`，RoPE 后 `del q_rot/q_pass/k_rot/k_pass` | 默认 24 个 MLA 层、170,929 上下文按 fp16 计，单层调用峰值少旧 q/k 两份各 2.61 GiB（合计 5.22 GiB）再加 `kv_a` 1.32 GiB，约 **6.54 GiB**；避免旧视图把张量拖到函数结束；输出/梯度与 R8 误差 **0** |
+| R9-3 | MoE 路由/专家/输出链内存优化 | 推理分支：router `sigmoid_/add_` 原地执行、`topk` 后 `del logits`、`w.div_`、`dispatch` 后 `del z`、shared 输出 `out.add_`、专家 `gate.mul_(w3)` 与 `y.mul_(路由权重)` 原地乘法；训练分支保留原 out-of-place autograd 路径 | 默认配置 170,929 上下文按 fp16 计：路由 logits 少一份 0.33 GiB、latent `z` 在 up 前释放 1.30 GiB、hidden 结果少一份 2.61 GiB；shared expert 中间量少一份 2.61 GiB，routed expert 平均每组少约 0.22 GiB；推理与 grad-enabled 参考 logits/梯度误差 **0** |
+| R9-4 | Mamba 门控与 FusionBlock 第二段残差原地累加 | 推理分支 Mamba `norm(y).mul_(silu(z))`、`FusionBlock` 第二段 `x.add_(moe_out)` 原地写回；训练/在计算图内仍走 out-of-place | Mamba 少一份 `[B,T,d_inner]` 峰值中间量（默认 170,929 上下文 fp16 约 **5.21 GiB**）；FusionBlock 每层第二次残差少一份 `[B,T,hidden]`（约 **2.61 GiB**）；58 项单测、`test_forward.py`、参数统计与基准全部通过 |
+
 ## 4. 2026-12-26 R8 已落地（回退 R7 有界缓存后的替代优化；同能力、零接口变化）
 
 > R7（滑窗层有界 KV 缓存）因会改变 `past["k"]` 形状/历史语义已按用户要求回退（revert），KV cache 恢复完整历史语义。R8 改为完全不改缓存形状、配置与锁定口径的 prefill 激活/拷贝优化。
