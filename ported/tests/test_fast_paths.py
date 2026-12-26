@@ -18,6 +18,8 @@ from modeling_fusion import (
     FusionModel,
     Mamba2Block,
     MoE,
+    KVCache,
+    chunked_gated_delta_rule,
 )
 from ported.adapters.speculative import (
     draft_with_mtp,
@@ -34,6 +36,74 @@ def tiny_cfg():
 class TestFastPaths(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
+
+    def test_chunked_gated_delta_rule_matches_loop_and_split(self):
+        torch.manual_seed(0)
+        b, h, t, dk, dv = 2, 3, 37, 8, 8
+        q = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        k = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        v = torch.randn(b, h, t, dv)
+        beta = torch.sigmoid(torch.randn(b, h, t))
+        alpha = torch.sigmoid(torch.randn(b, h, t))
+
+        def loop(q_, k_, v_, beta_, alpha_, state=None):
+            state = torch.zeros(b, h, dk, dv) if state is None else state
+            outs = []
+            for i in range(q_.shape[2]):
+                kt, vt = k_[:, :, i], v_[:, :, i]
+                a = alpha_[:, :, i, None, None]
+                be = beta_[:, :, i, None, None]
+                kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
+                kS = torch.einsum("bhd,bhde->bhe", kt, state)
+                state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
+                outs.append(torch.einsum("bhd,bhde->bhe", q_[:, :, i], state))
+            return torch.stack(outs, dim=2), state
+
+        with torch.no_grad():
+            y_ref, s_ref = loop(q, k, v, beta, alpha)
+            for chunk in (4, 16):
+                y, state = chunked_gated_delta_rule(q, k, v, beta, alpha, chunk_size=chunk)
+                self.assertLess((y - y_ref).abs().max().item(), 1e-5)
+                self.assertLess((state - s_ref).abs().max().item(), 1e-5)
+            # 分块续跑（带块间 state）与整段一致，对应 KV cache 增量续算
+            y1, s1 = chunked_gated_delta_rule(
+                q[:, :, :17], k[:, :, :17], v[:, :, :17], beta[:, :, :17], alpha[:, :, :17], chunk_size=4
+            )
+            y2, s2 = chunked_gated_delta_rule(
+                q[:, :, 17:], k[:, :, 17:], v[:, :, 17:], beta[:, :, 17:], alpha[:, :, 17:],
+                state=s1, chunk_size=4
+            )
+            self.assertLess((torch.cat([y1, y2], dim=2) - y_ref).abs().max().item(), 1e-5)
+            self.assertLess((s2 - s_ref).abs().max().item(), 1e-5)
+
+    def test_kv_cache_uses_preallocated_buffer_on_decode(self):
+        cfg = tiny_cfg()
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 10))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            cache = KVCache(len(cfg.execution_schedule()))
+            out = model(input_ids=ids[:, :4], past_key_values=cache)
+            layer_cache = cache.layers[3]
+            self.assertIn("k", layer_cache)
+            self.assertIn("idx_k", layer_cache)
+            logits = [out["logits"]]
+            out = model(input_ids=ids[:, 4:5], past_key_values=cache)
+            logits.append(out["logits"])
+            self.assertIn("_k_buf", layer_cache)
+            self.assertIn("_idx_k_buf", layer_cache)
+            k_ptr = layer_cache["k"].data_ptr()
+            idx_ptr = layer_cache["idx_k"].data_ptr()
+            out = model(input_ids=ids[:, 5:6], past_key_values=cache)
+            logits.append(out["logits"])
+            # 容量内追加不重新分配/拷贝整段历史
+            self.assertEqual(layer_cache["k"].data_ptr(), k_ptr)
+            self.assertEqual(layer_cache["idx_k"].data_ptr(), idx_ptr)
+            cached = torch.cat(logits, dim=1)
+        self.assertLess((full[:, :6] - cached).abs().max().item(), 1e-4)
+        self.assertTrue(torch.isfinite(cached).all())
+        self.assertEqual(layer_cache["k"].shape[2], 6)
+        self.assertEqual(layer_cache["idx_k"].shape[1], 6)
 
     def test_mamba2_chunked_scan_matches_loop(self):
         cfg = tiny_cfg()

@@ -78,6 +78,14 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R4 已落地（同能力工程优化；不改任何锁定参数）
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R4-1 | Gated DeltaNet 分块并行 | `modeling_fusion.py::chunked_gated_delta_rule`，`GatedDeltaNet` 完整 prefill / 多 token 增量改走分块，单 token 增量走一步 matmul | 与逐 token 参考循环误差 <2e-7（含块间 state 续跑）；CPU 微基准 B=1/H=16/T=256/D=64：0.0320s → 0.0119s，**2.69×**；数学口径不变 |
+| R4-2 | KV cache 预留缓冲追加 | `modeling_fusion.py::_cache_append`，MLA 的 k/v 与共享 indexer 的 idx_k 不再每步 `torch.cat` 复制整段历史，按 256 token slack 分段扩容 | CPU 512 步追加微基准：0.0083s → 0.0051s，**1.62×**；缓存前向/增量等价单测误差 <1e-4，容量内不重分配 |
+| R4-3 | GDP / 短序列索引器小优化 | `GatedDeltaProduct` 内循环改广播外积 + matmul；`DSIndexer.forward` 在 `topk >= T` 时跳过 topk/scatter | 不改变输出；tiny 推理与 53 项单测全部通过 |
+
 ## 4. 2026-12-20 已落地（同能力工程优化，不改 878B / top-87 / 96 层 / 1.05M）
 
 按“不降能力，只优化代码”完成并推送；`config.json` 参数一字节未动（总参 10028.63B / 激活 877.99B）：

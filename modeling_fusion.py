@@ -483,6 +483,12 @@ class DSIndexer(nn.Module):
                 return keep, k
             return keep
         kk = min(self.topk, t)
+        if kk >= t:
+            # 短序列不足 top-k 个：全部可见位置入选，跳过 topk + scatter
+            keep = torch.ones_like(scores, dtype=torch.bool) if m is None else m.bool().expand_as(scores)
+            if return_k:
+                return keep, k
+            return keep
         idx = scores.topk(kk, dim=-1).indices            # [B,H,T,k]
         keep = torch.zeros_like(scores, dtype=torch.bool)
         keep.scatter_(-1, idx, True)
@@ -592,10 +598,10 @@ class MLAttention(nn.Module):
             k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
         # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
-        # KV cache：只拼接历史，不改动任何投影/旋转计算
+        # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算
         if past is not None and "k" in past:
-            k_all = torch.cat([past["k"], k], dim=2)
-            v_all = torch.cat([past["v"], v], dim=2)
+            k_all = _cache_append(past, "k", k, dim=2)
+            v_all = _cache_append(past, "v", v, dim=2)
         else:
             k_all, v_all = k, v
         k_len = k_all.shape[2]
@@ -617,12 +623,11 @@ class MLAttention(nn.Module):
                 keep = keep & reuse_sparse.bool()
             elif past is not None and "k" in past:
                 idx_k_new = self.indexer.k_proj(x)
-                idx_k_all = torch.cat([past["idx_k"], idx_k_new], dim=1)
+                idx_k_all = _cache_append(past, "idx_k", idx_k_new, dim=1)
                 sparse = self.indexer.step_keep(x, idx_k_all, keep, position_offset)
                 reuse = sparse.any(dim=1, keepdim=True)
                 keep = keep & reuse
                 self._last_reuse_mask = reuse
-                past["idx_k"] = idx_k_all
             elif t > 1:
                 # 索引器只在因果+滑窗允许的位置里选 top-k（与增量解码的 step_keep 同口径）
                 sparse, idx_k = self.indexer(x, keep, return_k=True)
@@ -654,6 +659,102 @@ class MLAttention(nn.Module):
 # ---------------------------------------------------------------------------
 # 2) Gated DeltaNet（Qwen4）与 Mamba-2（Nemotron）
 # ---------------------------------------------------------------------------
+
+def chunked_gated_delta_rule(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    alpha: torch.Tensor,
+    state: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+):
+    """Gated DeltaNet 的分块并行实现（数学等价，把 T 次逐 token 循环降为 T/chunk 次）。
+
+    q/k: [B,H,T,Dk]；v: [B,H,T,Dv]；beta/alpha: [B,H,T]；state: [B,H,Dk,Dv] 或 None。
+    递推：S_t = alpha_t*S_{t-1} + beta_t*k_t*(v_t - k_t^T*S_{t-1})^T，
+          o_t = q_t^T*S_t。
+    块内先解单位下三角线性方程组得到各 token 的有效更新 U，再用因果指数衰减矩阵
+    一次算出整块输出和块末状态；只使用 <=0 的指数差值，避免长块下溢/溢出。
+    """
+    b, h, t, dk = q.shape
+    dv = v.shape[-1]
+    if state is None:
+        state = q.new_zeros(b, h, dk, dv)
+    if t == 0:
+        return q.new_zeros(b, h, 0, dv), state
+    csize = max(1, int(chunk_size))
+    outs = []
+    eye_cache = {}
+    for start in range(0, t, csize):
+        end = min(start + csize, t)
+        length = end - start
+        qc = q[:, :, start:end]
+        kc = k[:, :, start:end]
+        vc = v[:, :, start:end]
+        bc = beta[:, :, start:end]
+        ac = alpha[:, :, start:end]
+        # g_i = sum_{j<=i} log(alpha_j)，块内累计衰减
+        g = torch.cumsum(ac.clamp_min(1e-6).log(), dim=-1)
+        g_prev = torch.cat([torch.zeros_like(g[:, :, :1]), g[:, :, :-1]], dim=-1)
+        kk = torch.einsum("bhjd,bhid->bhij", kc, kc)          # k_i·k_j
+        strict = torch.tril(q.new_ones(length, length, dtype=torch.bool), diagonal=-1)
+        tril_out = strict | torch.eye(length, dtype=torch.bool, device=q.device)
+        # (I + L) U = beta * (V - exp(g_{i-1}) * K S_prev)
+        diff_l = (g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
+        lmat = torch.where(
+            strict[None, None],
+            bc.unsqueeze(-1) * torch.exp(diff_l) * kk,
+            torch.zeros_like(kk),
+        )
+        eye = eye_cache.get(length)
+        if eye is None:
+            eye = torch.eye(length, dtype=q.dtype, device=q.device)
+            eye_cache[length] = eye
+        rhs = bc.unsqueeze(-1) * (
+            vc - torch.exp(g_prev).unsqueeze(-1) * (kc @ state)
+        )
+        upd = torch.linalg.solve_triangular(eye + lmat, rhs, upper=False, unitriangular=True)
+        # o_i = exp(g_i) * q_i^T*S_prev + sum_{j<=i} exp(g_i-g_j)*(q_i·k_j)*U_j
+        diff_o = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
+        weights = torch.where(
+            tril_out[None, None],
+            torch.exp(diff_o) * torch.einsum("bhid,bhjd->bhij", qc, kc),
+            torch.zeros_like(kk),
+        )
+        out = torch.exp(g).unsqueeze(-1) * (qc @ state) + torch.einsum("bhij,bhje->bhie", weights, upd)
+        outs.append(out)
+        last_g = g[:, :, -1]
+        kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
+        state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + torch.einsum("bhld,bhle->bhde", kw, upd)
+    return torch.cat(outs, dim=2), state
+
+
+def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256) -> torch.Tensor:
+    """为 KV cache 追加一段张量；容量不足时按 slack 预留缓冲，避免每步 torch.cat O(T^2) 拷贝。"""
+    old = past.get(key)
+    if old is None:
+        past[key] = new
+        return new
+    old_len = old.shape[dim]
+    new_len = old_len + new.shape[dim]
+    buf_key = f"_{key}_buf"
+    buf = past.get(buf_key)
+    if buf is None or buf.shape[dim] < new_len:
+        cap = new_len + max(0, int(slack))
+        shape = list(new.shape)
+        shape[dim] = cap
+        with torch.no_grad():
+            buf = new.new_empty(shape)
+            if old_len:
+                buf.narrow(dim, 0, old_len).copy_(old.detach())
+        past[buf_key] = buf
+    with torch.no_grad():
+        buf.narrow(dim, old_len, new.shape[dim]).copy_(new.detach())
+    view = buf.narrow(dim, 0, new_len)
+    past[key] = view
+    return view
+
 
 class GatedDeltaNet(nn.Module):
     """简化版 chunk 外循环的 delta rule，用于验证结构可组合性。"""
@@ -693,29 +794,30 @@ class GatedDeltaNet(nn.Module):
         beta = torch.sigmoid(self.beta_proj(xc)).transpose(1, 2)      # [B,H,T]
         alpha = torch.sigmoid(self.alpha_proj(xc)).transpose(1, 2)
 
-        # CUDA + FLA：完整 prefill 走 chunk_gated_delta_rule 核；缓存增量/CPU 走参考循环
+        # CUDA + FLA：完整 prefill 走 chunk_gated_delta_rule 核；缓存增量/CPU 走分块实现
         if past is None:
             fla_out = try_fla_gated_delta(q, k, v, beta, alpha)
             if fla_out is not None:
                 out = fla_out.transpose(1, 2).reshape(b, t, self.h * self.dv)
                 return self.o_proj(out)
 
-        if past is not None and "state" in past:
-            state = past["state"]
-        else:
-            state = x.new_zeros(b, self.h, self.dk, self.dv)
-        outs = []
-        for i in range(t):
-            kt, vt = k[:, :, i], v[:, :, i]
-            a = alpha[:, :, i].unsqueeze(-1).unsqueeze(-1)
-            be = beta[:, :, i].unsqueeze(-1).unsqueeze(-1)
-            kv = torch.einsum("bhd,bhe->bhde", kt, vt)
-            kS = torch.einsum("bhd,bhde->bhe", kt, state)
+        state = past["state"] if (past is not None and "state" in past) else None
+        if t == 1:
+            # 单 token 增量：直接一步递推，避免为长度 1 构造三角矩阵
+            if state is None:
+                state = x.new_zeros(b, self.h, self.dk, self.dv)
+            kt, vt = k[:, :, 0], v[:, :, 0]
+            a = alpha[:, :, 0].unsqueeze(-1).unsqueeze(-1)
+            be = beta[:, :, 0].unsqueeze(-1).unsqueeze(-1)
+            kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
+            kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
             state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
-            outs.append(torch.einsum("bhd,bhde->bhe", q[:, :, i], state))
+            out = torch.matmul(q[:, :, 0].unsqueeze(-2), state).squeeze(-2).unsqueeze(2)
+        else:
+            out, state = chunked_gated_delta_rule(q, k, v, beta, alpha, state=state)
         if past is not None:
             past["state"] = state
-        out = torch.stack(outs, dim=2).transpose(1, 2).reshape(b, t, self.h * self.dv)
+        out = out.transpose(1, 2).reshape(b, t, self.h * self.dv)
         return self.o_proj(out)
 
 
@@ -772,10 +874,10 @@ class GatedDeltaProduct(nn.Module):
                 kt, vt = k[s, :, :, i], v[s, :, :, i]
                 a = alpha[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
                 be = beta[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
-                kv = torch.einsum("bhd,bhe->bhde", kt, vt)
-                kS = torch.einsum("bhd,bhde->bhe", kt, state)
+                kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
+                kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
                 state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
-            outs.append(torch.einsum("bhd,bhde->bhe", q[:, :, i], state))
+            outs.append(torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2))
         if past is not None:
             past["state"] = state
         out = torch.stack(outs, dim=2).transpose(1, 2).reshape(b, t, self.h * self.dv)
