@@ -1,0 +1,159 @@
+name: compress-split-full-distill
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full_l5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage extension-grouped full tar and compress -10LT lstm5 single core
+        run: |
+          set -e
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          repo=Path.cwd(); order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          ed,rootname='full','QW-Super-Golden-AI'
+          stage_dir=Path('/tmp/stage')/ed; root=stage_dir/rootname
+          files=sorted((p.relative_to(stage_dir) for p in root.rglob('*') if p.is_file()), key=lambda p:(order.get(p.suffix.lower(),9), str(p)))
+          lp=Path('/tmp/order_full.list'); lp.write_text('\n'.join([rootname]+[str(p) for p in files])+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/full.tar'),'-T',str(lp)],cwd=stage_dir,check=True)
+          PY
+          ls -l out/full.tar
+          /usr/bin/time -f "full_l5 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 out/full.tar out/full.tar.paq8px
+          ls -l out/full.tar.paq8px
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-l5-paq8px
+          path: out/full.tar.paq8px
+          if-no-files-found: warn
+
+  distill_l5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage extension-grouped distill tar and compress -10LT lstm5 single core
+        run: |
+          set -e
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          repo=Path.cwd(); order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          ed,rootname='distill','QW-Super-Golden-AI-Distill'
+          stage_dir=Path('/tmp/stage')/ed; root=stage_dir/rootname
+          files=sorted((p.relative_to(stage_dir) for p in root.rglob('*') if p.is_file()), key=lambda p:(order.get(p.suffix.lower(),9), str(p)))
+          lp=Path('/tmp/order_distill.list'); lp.write_text('\n'.join([rootname]+[str(p) for p in files])+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/distill.tar'),'-T',str(lp)],cwd=stage_dir,check=True)
+          PY
+          ls -l out/distill.tar
+          /usr/bin/time -f "distill_l5 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 out/distill.tar out/distill.tar.paq8px
+          ls -l out/distill.tar.paq8px
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: distill-l5-paq8px
+          path: out/distill.tar.paq8px
+          if-no-files-found: warn
+
+  full_l5_11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage extension-grouped full tar, add swap, compress -11LT lstm5 single core
+        run: |
+          set -e
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          repo=Path.cwd(); order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          ed,rootname='full','QW-Super-Golden-AI'
+          stage_dir=Path('/tmp/stage')/ed; root=stage_dir/rootname
+          files=sorted((p.relative_to(stage_dir) for p in root.rglob('*') if p.is_file()), key=lambda p:(order.get(p.suffix.lower(),9), str(p)))
+          lp=Path('/tmp/order_full.list'); lp.write_text('\n'.join([rootname]+[str(p) for p in files])+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/full.tar'),'-T',str(lp)],cwd=stage_dir,check=True)
+          PY
+          ls -l out/full.tar
+          sudo fallocate -l 12G /swapfile2 || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=12288
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 >/dev/null
+          sudo swapon /swapfile2
+          /usr/bin/time -f "full_l5_11 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -11LT -lstmlayers=5 out/full.tar out/full.tar.paq8px
+          ls -l out/full.tar.paq8px
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-l5-11-paq8px
+          path: out/full.tar.paq8px
+          if-no-files-found: warn
+
+  distill_l5_11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage extension-grouped distill tar, add swap, compress -11LT lstm5 single core
+        run: |
+          set -e
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          repo=Path.cwd(); order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          ed,rootname='distill','QW-Super-Golden-AI-Distill'
+          stage_dir=Path('/tmp/stage')/ed; root=stage_dir/rootname
+          files=sorted((p.relative_to(stage_dir) for p in root.rglob('*') if p.is_file()), key=lambda p:(order.get(p.suffix.lower(),9), str(p)))
+          lp=Path('/tmp/order_distill.list'); lp.write_text('\n'.join([rootname]+[str(p) for p in files])+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/distill.tar'),'-T',str(lp)],cwd=stage_dir,check=True)
+          PY
+          ls -l out/distill.tar
+          sudo fallocate -l 12G /swapfile2 || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=12288
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 >/dev/null
+          sudo swapon /swapfile2
+          /usr/bin/time -f "distill_l5_11 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -11LT -lstmlayers=5 out/distill.tar out/distill.tar.paq8px
+          ls -l out/distill.tar.paq8px
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: distill-l5-11-paq8px
+          path: out/distill.tar.paq8px
+          if-no-files-found: warn

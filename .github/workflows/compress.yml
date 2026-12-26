@@ -1,7 +1,5 @@
 name: max-compress-esd
 on:
-  push:
-    branches: [compress-ci]
   workflow_dispatch:
 
 permissions:
