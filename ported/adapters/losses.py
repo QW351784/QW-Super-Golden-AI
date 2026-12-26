@@ -76,3 +76,46 @@ def modality_loss_weights(batch: dict, text_weight: float = 1.0, image_weight: f
     if batch.get("audio_values") is not None:
         weights["audio"] = float(audio_weight)
     return weights
+
+
+def on_policy_distill_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    response_weights: Optional[torch.Tensor | float] = None,
+    token_mask: Optional[torch.Tensor] = None,
+    hard_token_mask: Optional[torch.Tensor] = None,
+    hard_weight: float = 0.0,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Nanbeige4.3 OPD：逐 token 对齐 + 响应级回报加权 + 困难 turn 加权。
+
+    - 逐 token KL（dense token-level alignment）；
+    - response_weights 可为标量或 [B]（例如按最终回报/奖励归一化）；
+    - token_mask [B,T] 可屏蔽 prompt/无效 token；hard_token_mask [B,T] 可额外加重
+      学生仍挣扎或教师擅长的关键 turn；返回按有效 token 数归一化的标量。
+    """
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError("student and teacher logits must have the same shape")
+    student_logits = student_logits.float()
+    teacher_logits = teacher_logits.float()
+    t = float(temperature)
+    logp_s = F.log_softmax(student_logits / t, dim=-1)
+    p_t = F.softmax(teacher_logits / t, dim=-1)
+    # 逐 token KL: sum_v p_t * (log p_t - log p_s)
+    kl = (p_t * (p_t.clamp_min(1e-9).log() - logp_s)).sum(dim=-1)   # [B,T]
+    b, seq = kl.shape
+    weights = torch.ones((b, seq), dtype=kl.dtype, device=kl.device)
+    if token_mask is not None:
+        weights = weights * token_mask.to(dtype=kl.dtype, device=kl.device)
+    if response_weights is not None:
+        rw = torch.as_tensor(response_weights, dtype=kl.dtype, device=kl.device)
+        if rw.ndim == 0:
+            weights = weights * rw
+        elif rw.ndim == 1 and rw.shape[0] == b:
+            weights = weights * rw.view(b, 1)
+        else:
+            raise ValueError("response_weights must be scalar or [B]")
+    if hard_token_mask is not None and hard_weight:
+        weights = weights * (1.0 + float(hard_weight) * hard_token_mask.to(dtype=kl.dtype, device=kl.device))
+    denom = weights.sum().clamp_min(1e-9)
+    return (kl * weights).sum() / denom

@@ -1,0 +1,27 @@
+{
+  "updated": "2026-12-26",
+  "model": "Nemotron-Labs Cascade-3 30B-A3B (NVIDIA)",
+  "license": "OpenMDW-1.1",
+  "release": "2026-12-18",
+  "params": "31.58B total / ~3.2B active",
+  "architecture": {
+    "layers": 52,
+    "mamba2": 23,
+    "moe": 23,
+    "attention": 6,
+    "attention_gqa": "32 Q / 2 KV, head_dim 128, NoPE",
+    "kv_bytes_per_token_bf16": 6144,
+    "full_1m_kv_gib_bf16": 6.0,
+    "experts": "128 routed top-6 + 1 shared",
+    "hidden_size": 2688,
+    "vocab_size": 131072
+  },
+  "training": [
+    "Cascade RL",
+    "multi-domain on-policy distillation (MOPD)"
+  ],
+  "notes": [
+    "机制已由 mamba/mla + use_rope=False + MoE 覆盖；本配方仅记录，不新增代码。",
+    "6 个注意力层之外的层使用固定大小状态，1M 上下文 KV 只来自 6 层。"
+  ]
+}

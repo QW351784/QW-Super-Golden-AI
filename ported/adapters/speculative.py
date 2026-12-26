@@ -430,3 +430,20 @@ class DSparkMultiLayerDrafter(nn.Module):
         logits = self.lm_head(h) + markov_bias
         confidence = self.confidence(h, markov_emb)
         return {"logits": logits, "confidence": confidence}
+
+
+def dflash2_verify_budget(batch_size: int, schedules=None) -> int:
+    """Muse Glimmer 1.5 / DFlash2 的按批大小自适应验证预算（vLLM 口径）。
+
+    默认：batch 1–7 验证 15 个草稿；8–31 验证 7 个；32–128 验证 3 个；更大批只验证 1 个。
+    这样单用户能吃满 15-token 块，批量变大时不会让验证位置膨胀到 B×15。
+    """
+    if schedules is None:
+        schedules = ((7, 15), (31, 7), (128, 3))
+    n = int(batch_size)
+    if n <= 0:
+        raise ValueError("batch_size must be positive")
+    for upper, budget in schedules:
+        if n <= int(upper):
+            return int(budget)
+    return 1

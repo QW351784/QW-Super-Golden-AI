@@ -8,6 +8,7 @@ from .losses import (
     moe_load_stats,
     token_budget_penalty,
     modality_loss_weights,
+    on_policy_distill_loss,
 )
 from .trainer import TrainConfig, Trainer
 from .distill import Distiller
@@ -35,7 +36,9 @@ from .speculative import (
     draft_with_mtp,
     speculative_decode_step,
     speculative_generate,
+    dflash2_verify_budget,
 )
+from .self_evolve import CapabilityMatrix, DynamicTaskBank, ExperimentTree
 
 __all__ = [
     "WSDScheduler",
@@ -54,6 +57,7 @@ __all__ = [
     "moe_load_stats",
     "token_budget_penalty",
     "modality_loss_weights",
+    "on_policy_distill_loss",
     "TrainConfig",
     "Trainer",
     "Distiller",
@@ -82,4 +86,8 @@ __all__ = [
     "draft_with_mtp",
     "speculative_decode_step",
     "speculative_generate",
+    "dflash2_verify_budget",
+    "CapabilityMatrix",
+    "DynamicTaskBank",
+    "ExperimentTree",
 ]

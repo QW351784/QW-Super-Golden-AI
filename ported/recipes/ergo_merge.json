@@ -1,0 +1,31 @@
+{
+  "updated": "2026-12-26",
+  "model": "Amazon Ergo (Amazon Frontier Model Research)",
+  "license": "Amazon Ergo Open-Weights License",
+  "release": "2026-12-01",
+  "params": "1.1T total / 55B active per token; DSpark drafter ~3B",
+  "config_patch": {
+    "num_hidden_layers": 64,
+    "attn_types_helper": "ergo_attn_types(64) -> 48 swa + 16 mla",
+    "layer_windows_helper": "ergo_layer_windows(64, swa_window=512)",
+    "global_nope": true,
+    "qk_norm_per_head": true,
+    "moe_relu2": true,
+    "moe_expert_norm": true,
+    "n_routed_experts": 256,
+    "num_experts_per_tok": 8,
+    "n_shared_experts": 1,
+    "max_position_embeddings": 1048576
+  },
+  "architecture": {
+    "layers": "1 dense + 63 MoE",
+    "expert": "non-gated ReLU^2, 4096 inter",
+    "output_norm": "per-active-expert RMSNorm + learned scale",
+    "routing": "sigmoid top-8 renormalized",
+    "attention": "64Q/8KV, head_dim 128, per-head Q/K RMSNorm; 48 SWA-512 RoPE + 16 global NoPE"
+  },
+  "notes": [
+    "路由缩放 2.83 未硬编码，需要时可在损失/路由侧另加。",
+    "不修改 config_ollama_4060.json。"
+  ]
+}

@@ -61,6 +61,63 @@ def ling33_attn_types(n: int = 72, kda_layers: int = 7, csa_layers: int = 1) -> 
     return ["mla" if (i + 1) % period == 0 else "delta" for i in range(n)]
 
 
+def muse_glimmer_attn_types(n: int = 52, local_layers: int = 3, global_layers: int = 1) -> List[str]:
+    """Meta Muse Glimmer 1.5：每 4 层 = 3 局部 SWA（2,048）+ 1 全局层，52 层重复 13 次。"""
+    period = int(local_layers) + int(global_layers)
+    if period <= 0:
+        raise ValueError("local_layers + global_layers must be > 0")
+    return ["mla" if (i + 1) % period == 0 else "swa" for i in range(n)]
+
+
+def muse_glimmer_layer_windows(n: int = 52, swa_window: int = 2048,
+                               local_layers: int = 3, global_layers: int = 1) -> List[int]:
+    """Muse Glimmer 1.5 逐层窗口：局部 2,048，全局 0（不截断）。"""
+    period = int(local_layers) + int(global_layers)
+    return [0 if (i + 1) % period == 0 else int(swa_window) for i in range(n)]
+
+
+def ergo_attn_types(n: int = 64, local_layers: int = 3, global_layers: int = 1) -> List[str]:
+    """Amazon Ergo：64 层 = 48 个 512-token SWA + 16 个全局 NoPE 层（3:1）。"""
+    period = int(local_layers) + int(global_layers)
+    if period <= 0:
+        raise ValueError("local_layers + global_layers must be > 0")
+    return ["mla" if (i + 1) % period == 0 else "swa" for i in range(n)]
+
+
+def ergo_layer_windows(n: int = 64, swa_window: int = 512,
+                       local_layers: int = 3, global_layers: int = 1) -> List[int]:
+    """Amazon Ergo 逐层窗口：48 个局部层窗口 512，16 个全局层窗口 0。"""
+    period = int(local_layers) + int(global_layers)
+    return [0 if (i + 1) % period == 0 else int(swa_window) for i in range(n)]
+
+
+def mistral5_attn_types(num_blocks: int = 40, sparse_blocks: int = 8) -> List[str]:
+    """Mistral 5 Nano/Flash 的混合块配比：GDP 线性注意力块 + 稀疏 softmax 块。
+
+    Nano: 40 块 = 32 GDP + 8 稀疏注意力；Flash: 52 块 = 40 GDP + 12 稀疏注意力。
+    稀疏块按均匀间隔放置；返回 ``gdp`` / ``mla`` 供 FusionConfig.attn_types 使用。
+    """
+    num_blocks = int(num_blocks)
+    sparse_blocks = int(sparse_blocks)
+    if num_blocks <= 0 or sparse_blocks < 0 or sparse_blocks > num_blocks:
+        raise ValueError("invalid block counts")
+    out = ["gdp"] * num_blocks
+    if sparse_blocks:
+        # 均匀分布并在末尾固定一个稀疏块（i+1 形式，保证 Flash/Nano 都覆盖最后一个块）
+        step = num_blocks / float(sparse_blocks)
+        positions = sorted({min(num_blocks - 1, int(round((i + 1) * step)) - 1) for i in range(sparse_blocks)})
+        # 集合去重后不足时从后往前补齐
+        j = num_blocks - 1
+        while len(positions) < sparse_blocks and j >= 0:
+            if j not in positions:
+                positions.append(j)
+                positions.sort()
+            j -= 1
+        for pos in positions[:sparse_blocks]:
+            out[pos] = "mla"
+    return out
+
+
 @dataclass
 class VisionConfig:
     hidden_size: int = 1280
@@ -130,6 +187,15 @@ class FusionConfig:
     gate_floor: float = 0.0
     # NoPE（Kimi Gated MLA / Olmicro）：关闭 RoPE 旋转，保留内容注意力
     use_rope: bool = True
+    # Muse Glimmer 1.5 / Amazon Ergo：局部 SWA 层保留 RoPE，全局（mla）层用 NoPE
+    global_nope: bool = False
+    # Amazon Ergo：MoE 专家非门控 ReLU² + 每个激活专家输出独立 RMSNorm/可学习缩放
+    moe_relu2: bool = False
+    moe_expert_norm: bool = False
+    # Amazon Ergo：所有注意力层对每个头的 Q/K 做 RMSNorm（稳定长上下文注意力）
+    qk_norm_per_head: bool = False
+    # Mistral 5：Gated DeltaProduct（gdp）每 token 做 gdp_steps 次 Householder 更新再读一次状态
+    gdp_steps: int = 3
     index_topk: int = 256
     index_n_heads: int = 8
     index_head_dim: int = 128
@@ -203,6 +269,16 @@ class FusionConfig:
                 raise ValueError("ple_layers must be valid layer indices")
         if self.gate_floor < 0:
             raise ValueError("gate_floor must be >= 0")
+        if self.gdp_steps < 1:
+            raise ValueError("gdp_steps must be >= 1")
+
+    def rope_for_layer(self, layer_idx: int) -> bool:
+        """按层决定是否用 RoPE：global_nope 时全局 mla 层关闭旋转，局部 swa 保持。"""
+        if not self.use_rope:
+            return False
+        if self.global_nope and self.attn_types[layer_idx] == "mla":
+            return False
+        return True
 
     def window_for_layer(self, layer_idx: int) -> int:
         if self.layer_windows is not None:
@@ -434,9 +510,11 @@ class DSIndexer(nn.Module):
 
 class MLAttention(nn.Module):
     def __init__(self, cfg: FusionConfig, layer_idx: int, shared_indexer: Optional[DSIndexer],
-                 use_indexer: bool = True, window: Optional[int] = None):
+                 use_indexer: bool = True, window: Optional[int] = None,
+                 use_rope: Optional[bool] = None):
         super().__init__()
         self.cfg = cfg
+        self.use_rope = cfg.use_rope if use_rope is None else bool(use_rope)
         self.n_heads = cfg.num_attention_heads
         self.head_dim = cfg.head_dim
         self.rope_dim = cfg.qk_rope_head_dim          # 与 kv_a_proj 的 rope 分量严格一致
@@ -458,6 +536,8 @@ class MLAttention(nn.Module):
             self.indexer = None
         self.sink = nn.Parameter(torch.zeros(self.n_heads)) if cfg.attention_sink else None
         self.gate = nn.Linear(cfg.hidden_size, self.n_heads, bias=False) if cfg.head_wise_gate else None
+        self.q_norm = RMSNorm(cfg.head_dim, cfg.norm_eps) if cfg.qk_norm_per_head else None
+        self.k_norm = RMSNorm(cfg.head_dim, cfg.norm_eps) if cfg.qk_norm_per_head else None
         self.window = cfg.sliding_window if window is None else window
         self.use_sdpa = True                      # False 时走手写注意力（单测做等价对照）
 
@@ -501,13 +581,16 @@ class MLAttention(nn.Module):
         k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
         k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
         v = v.transpose(1, 2)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
         k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
-        if self.cfg.use_rope:
+        if self.use_rope:
             q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
             k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
-        # use_rope=False 时走 NoPE（Kimi Gated MLA / Ai2 Olmicro），q/k 保持原值
+        # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
         # KV cache：只拼接历史，不改动任何投影/旋转计算
         if past is not None and "k" in past:
@@ -636,6 +719,69 @@ class GatedDeltaNet(nn.Module):
         return self.o_proj(out)
 
 
+class GatedDeltaProduct(nn.Module):
+    """Mistral 5 Gated DeltaProduct 参考实现（每 token 做 gdp_steps 次 delta 更新再读一次）。
+
+    与 GatedDeltaNet 的区别：一次读取状态前，用独立的 k/v/beta/alpha 投影连续做
+    ``gdp_steps`` 次 Householder 式 delta 更新，提高循环记忆表达力；不引入额外 KV cache。
+    为保持 CPU 可测，这里用逐 token 参考循环，不调用 FLA 核。
+    """
+
+    def __init__(self, cfg: FusionConfig):
+        super().__init__()
+        self.h = int(cfg.delta_heads)
+        self.dk = int(cfg.delta_head_dim)
+        self.dv = int(cfg.delta_head_dim)
+        self.steps = max(1, int(cfg.gdp_steps))
+        total = self.h * self.steps
+        self.q_proj = nn.Linear(cfg.hidden_size, self.h * self.dk, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, total * self.dk, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, total * self.dv, bias=False)
+        self.beta_proj = nn.Linear(cfg.hidden_size, total, bias=False)
+        self.alpha_proj = nn.Linear(cfg.hidden_size, total, bias=False)
+        self.conv = nn.Conv1d(
+            cfg.hidden_size, cfg.hidden_size, cfg.conv_kernel,
+            groups=cfg.hidden_size, padding=cfg.conv_kernel - 1,
+        )
+        self.o_proj = nn.Linear(self.h * self.dv, cfg.hidden_size, bias=False)
+
+    def forward(self, x, past=None, **kwargs):
+        b, t, _ = x.shape
+        ksz = self.conv.kernel_size[0]
+        if past is not None and "conv_tail" in past:
+            xs_cat = torch.cat([past["conv_tail"], x.transpose(1, 2)], dim=-1)
+            conv_out = F.conv1d(xs_cat, self.conv.weight, self.conv.bias, groups=self.conv.groups)
+            xc = F.silu(conv_out).transpose(1, 2)
+            past["conv_tail"] = xs_cat[:, :, -(ksz - 1):]
+        else:
+            xc = F.silu(self.conv(x.transpose(1, 2))[:, :, :t]).transpose(1, 2)
+            if past is not None:
+                past["conv_tail"] = x.transpose(1, 2)[:, :, -(ksz - 1):]
+        q = F.normalize(self.q_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
+        k = F.normalize(self.k_proj(xc).view(b, t, self.steps, self.h, self.dk), dim=-1)
+        k = k.permute(2, 0, 3, 1, 4)                   # [S,B,H,T,dk]
+        v = self.v_proj(xc).view(b, t, self.steps, self.h, self.dv).permute(2, 0, 3, 1, 4)
+        beta = torch.sigmoid(self.beta_proj(xc).view(b, t, self.steps, self.h)).permute(2, 0, 3, 1)
+        alpha = torch.sigmoid(self.alpha_proj(xc).view(b, t, self.steps, self.h)).permute(2, 0, 3, 1)
+        state = past["state"] if (past is not None and "state" in past) else x.new_zeros(
+            b, self.h, self.dk, self.dv
+        )
+        outs = []
+        for i in range(t):
+            for s in range(self.steps):
+                kt, vt = k[s, :, :, i], v[s, :, :, i]
+                a = alpha[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
+                be = beta[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
+                kv = torch.einsum("bhd,bhe->bhde", kt, vt)
+                kS = torch.einsum("bhd,bhde->bhe", kt, state)
+                state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
+            outs.append(torch.einsum("bhd,bhde->bhe", q[:, :, i], state))
+        if past is not None:
+            past["state"] = state
+        out = torch.stack(outs, dim=2).transpose(1, 2).reshape(b, t, self.h * self.dv)
+        return self.o_proj(out)
+
+
 class Mamba2Block(nn.Module):
     """简化 Mamba-2：对角 A、选择性 scan、门控输出。"""
 
@@ -707,14 +853,20 @@ class Mamba2Block(nn.Module):
 # ---------------------------------------------------------------------------
 
 class Expert(nn.Module):
-    def __init__(self, dim: int, inter: int, gate_floor: float = 0.0):
+    def __init__(self, dim: int, inter: int, gate_floor: float = 0.0,
+                 non_gated_relu2: bool = False):
         super().__init__()
         self.w1 = nn.Linear(dim, inter, bias=False)
         self.w2 = nn.Linear(inter, dim, bias=False)
-        self.w3 = nn.Linear(dim, inter, bias=False)
+        self.non_gated_relu2 = bool(non_gated_relu2)
+        if not self.non_gated_relu2:
+            self.w3 = nn.Linear(dim, inter, bias=False)
         self.gate_floor = float(gate_floor)
 
     def forward(self, x):
+        if self.non_gated_relu2:
+            # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
+            return self.w2(F.relu(self.w1(x)).pow(2))
         # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度
         return self.w2((F.silu(self.w1(x)) + self.gate_floor) * self.w3(x))
 
@@ -727,13 +879,18 @@ class MoE(nn.Module):
         self.router = nn.Linear(cfg.hidden_size, self.n, bias=False)
         self.register_buffer("router_bias", torch.zeros(self.n))
         self.down = nn.Linear(cfg.hidden_size, cfg.moe_latent_size, bias=False)
+        self.expert_norm = bool(cfg.moe_expert_norm)
+        if self.expert_norm:
+            # Ergo：每个路由专家输出独立 RMSNorm 后再乘每专家可学习缩放，防幅度大的专家支配加权和
+            self.expert_scale = nn.Parameter(torch.ones(self.n, cfg.moe_latent_size))
         self.experts = nn.ModuleList(
-            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, cfg.gate_floor)
+            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, cfg.gate_floor,
+                    non_gated_relu2=cfg.moe_relu2)
              for _ in range(self.n)]
         )
         self.up = nn.Linear(cfg.moe_latent_size, cfg.hidden_size, bias=False)
         self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1),
-                             cfg.gate_floor)
+                             cfg.gate_floor, non_gated_relu2=cfg.moe_relu2)
 
     def forward(self, x, **kwargs):
         b, t, d = x.shape
@@ -764,6 +921,8 @@ class MoE(nn.Module):
             sl = slice(start, start + c)
             tok = sorted_tok[sl]
             y = self.experts[e](z[tok])
+            if self.expert_norm:
+                y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6) * self.expert_scale[e]
             out.index_add_(0, tok, y * sorted_w[sl].unsqueeze(-1))
             start += c
         return out
@@ -867,12 +1026,16 @@ class FusionBlock(nn.Module):
         self.norm2 = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         if self.attn_type == "mla":
             self.attn = MLAttention(cfg, layer_idx, shared_indexer,
-                                    use_indexer=True, window=cfg.window_for_layer(layer_idx))
+                                    use_indexer=True, window=cfg.window_for_layer(layer_idx),
+                                    use_rope=cfg.rope_for_layer(layer_idx))
         elif self.attn_type == "swa":
             self.attn = MLAttention(cfg, layer_idx, None,
-                                    use_indexer=False, window=cfg.window_for_layer(layer_idx))
+                                    use_indexer=False, window=cfg.window_for_layer(layer_idx),
+                                    use_rope=cfg.rope_for_layer(layer_idx))
         elif self.attn_type == "delta":
             self.attn = GatedDeltaNet(cfg)
+        elif self.attn_type == "gdp":
+            self.attn = GatedDeltaProduct(cfg)
         elif self.attn_type == "mamba":
             self.attn = Mamba2Block(cfg)
         else:

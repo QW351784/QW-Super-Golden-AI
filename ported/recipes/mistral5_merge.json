@@ -1,0 +1,34 @@
+{
+  "updated": "2026-12-26",
+  "model": "Mistral 5 Nano / Flash preview (Mistral AI + NVIDIA)",
+  "license": "Mistral 5 Ecosystem (modified MIT; $1B+ revenue / MaaS separate agreement)",
+  "release": "2026-12-17",
+  "variants": {
+    "nano": {
+      "params": "95.2B total / 6.7B active",
+      "blocks": 40,
+      "attn_types_helper": "mistral5_attn_types(40, 8)",
+      "gdp": 32,
+      "sparse": 8
+    },
+    "flash": {
+      "params": "422.1B total / 24.1B active",
+      "blocks": 52,
+      "attn_types_helper": "mistral5_attn_types(52, 12)",
+      "gdp": 40,
+      "sparse": 12
+    }
+  },
+  "config_patch": {
+    "gdp_steps": 3,
+    "num_residual_streams": 3,
+    "n_routed_experts": 512,
+    "num_experts_per_tok": 10,
+    "n_shared_experts": 1,
+    "max_position_embeddings": 1048576
+  },
+  "notes": [
+    "attn_types 里的 gdp 走 GatedDeltaProduct；mla 走现有 MLA+DSIndexer，indexer top-k 已按查询头并集共享。",
+    "稀疏块位置为均匀分布参考配比，官方 config 的 exact pattern 可替换 helper 输出。"
+  ]
+}

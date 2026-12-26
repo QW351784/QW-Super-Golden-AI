@@ -65,6 +65,8 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 结构比例：**96 层 = 48 × Gated DeltaNet + 24 × Mamba-2 + 24 × MLA**；前 2 层 dense MLP，后 94 层 MoE（1044 专家，top-87，1 共享专家，latent 4096）。
 
+2026-12-26 R3 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md)）：**Muse Glimmer 1.5** 4:1 局部 2,048 SWA/全局 NoPE 配比与 DFlash2 批验证预算、**Amazon Ergo** 3:1 SWA-512/全局 NoPE + 非门控 ReLU² 专家 + 每专家 RMSNorm + 逐头 Q/K RMSNorm、**Mistral 5** GatedDeltaProduct（每 token 3 次 delta 更新）与 Nano/Flash 块配比、**Nanbeige4.3** OPD 响应/困难 turn 加权损失、**Sage-Evolve** 能力矩阵/动态题库/实验树适配器；另记录 Cascade-3、ZAYA1.5-Diffusion、Prelude 9B、Bienenelfe-Mini、Nemotron 3.5 Decision、EmbeddingGemma Biomedicine、Ling-3.2-Flash 等待选模型。全部开关默认关闭，不改锁定 4060 参数。
+
 2026-12-26 R2 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)）：**Ling-3.3-flash** 7:1 KDA/CSA 配比 helper 与 DSpark 多层隐状态草稿器（`DSparkMultiLayerDrafter`）、**GLM-5.4** 循环索引复用（`loop_reuse_index`）与渐进门控（`loop_progressive_gate`）、**GroupClip** 解耦梯度裁剪（`group_clip_grad_norm_`，支持 `--group-clip`）、QSA 无 mask 快速路径；默认全部关闭，不改锁定 4060 参数。
 
 2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。

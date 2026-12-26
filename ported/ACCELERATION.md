@@ -1,4 +1,4 @@
-# 加速清单（2026-12-26 R2 更新：Ling-3.3-flash 7:1+DSpark、GLM-5.4 循环索引复用/渐进门控、GroupClip、QSA 快速路径）
+# 加速清单（2026-12-26 R3 更新：Muse/Ergo 4:1 混合+NoPE、Ergo ReLU²/专家 RMSNorm/QK-Norm、Mistral 5 GDP、DFlash2 批预算、Nanbeige OPD、Sage-Evolve 观测）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
@@ -25,6 +25,13 @@
 | Gated Progressive Updates | GLM-5.4 | 重复 pass 输出按 `y=prev+g*(y-prev)` 混合 | 防止循环激活值越跑越大 | `loop_progressive_gate=True` 已实现，默认关闭 |
 | GroupClip 解耦梯度裁剪 | arXiv:2611.04449 | 词嵌入与主干预分别裁剪；FP64 或 copy-free 重缩放 | 近零嵌入行 1e19 梯度不再把主干更新压没 | `group_clip_grad_norm_` + `--group-clip` 已接入 Trainer/Distiller |
 | QSA 无 mask 快速路径 | Qwen4 细节 / QW | 无 mask 时跳过全尺寸 bool 张量分配 | 省一次 [B,H,T,S] 布尔分配 | `DSIndexer._qsa_block_select(keep=None)` 已优化 |
+| Muse 4:1 局部/全局 + 全局 NoPE | Muse Glimmer 1.5 | 39 个 2,048 SWA + 13 个全局 NoPE，局部保留 RoPE | 只让全局层保留长程 KV；局部层位置编码更省 | `muse_glimmer_attn_types` / `muse_glimmer_layer_windows` + `global_nope` |
+| Ergo 3:1 SWA-512/全局 + 逐头 QK-Norm | Amazon Ergo | 48 个 512 SWA(RoPE)+16 个全局 NoPE；逐头 Q/K RMSNorm | 1M 上下文只有 16 层存长程 KV，KV 约省 4× | `ergo_attn_types` / `ergo_layer_windows`、`global_nope`、`qk_norm_per_head` |
+| 非门控 ReLU² + 每专家 RMSNorm | Amazon Ergo | 专家去掉 gate 分支，ReLU² 约半数为 0；每专家输出归一化+可学习缩放 | 便于稀疏内核跳过零行；防幅度大的专家支配加权和 | `moe_relu2`、`moe_expert_norm` 已实现 |
+| Gated DeltaProduct | Mistral 5 | 每 token 连续 3 次 Householder/delta 更新再读一次状态 | 同等状态大小下提高循环记忆表达力 | `GatedDeltaProduct`（`attn_types="gdp"`、`gdp_steps=3`） |
+| DFlash2 自适应验证预算 | Muse Glimmer 1.5 / vLLM | 批 1–7 验 15，8–31 验 7，32–128 验 3，更大批验 1 | 高并发时限制验证位置膨胀 | `dflash2_verify_budget` 已实现 |
+| OPD 响应/困难 turn 加权 | Nanbeige4.3-3B | 逐 token KL + 响应级回报权重 + 困难 turn 加权 | 把蒸馏预算集中到关键/易错 turn | `on_policy_distill_loss` 已实现 |
+| 黑盒动态观测 | Sage-Evolve-35B | 12×12 能力矩阵、平台期刷新题库、实验树记忆 | 减少静态评测饱和与过拟合 | `CapabilityMatrix` / `DynamicTaskBank` / `ExperimentTree` |
 | Loop Transformer | GLM-5.4 | 78 层存储、中段 28 层执行两遍，共 106 层计算；不增加参数量 | 同参数量下提升循环深度/长链推理；代价是每 token 多约 1/3 层计算 | 已实现 `loop_start_layer/loop_end_layer/loop_passes` + `execution_schedule()`，含 KV cache 槽位；单测参数数不变、前向可用 |
 | DFly2 / DFly2.1 零 KV 草稿 | Hy4.1 flash、Tencent AngelSpec（Apache-2.0） | 5 层 0.85B 草稿器；每层复用目标模型对应稀疏注意力层的 KV 与 indexer top-k（最多约 2K keys）；不建草稿 KV | 草稿器零额外 KV 内存；每个草稿 token 注意力成本与上下文长度无关；官方口径相对 DSpark Agentic 接收长度 +10.4%、最高单项 4.2×（H20 高并发 64K SWE 吞吐 +81%） | 参考实现 `DFly2DraftLayer` / `DFly2Drafter` 已加到 `ported/adapters/speculative.py`；`extra_kv_cache_bytes()==0`，单测验证 |
 | 1:3 稀疏/SWA 交替 | Hy4.1 flash、Muse Glimmer 1.5（3 局部 SWA : 1 全局） | Hy4.1：12 层 IndexPool 稀疏 + 30 层 SWA（512 窗口）；Glimmer：52 层里 39 层 SWA（2,048 窗口）+ 13 层全局 | 多数层只算局部窗口，少数层做稀疏/全局检索；30B dense 可把 1M 上下文装进 32GB 消费卡 | 已实现 `attn_type="swa"`（无 indexer）+ `swa_window` + `layer_windows` 逐层窗口；可与 `mla` 稀疏层混排；MTP layer0 为 swa/mla 的 RoPE 问题已修 |

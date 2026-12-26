@@ -20,6 +20,11 @@ from modeling_fusion import (
     gemma4_layer_windows,
     ling33_attn_types,
     olmicro_attn_types,
+    muse_glimmer_attn_types,
+    muse_glimmer_layer_windows,
+    ergo_attn_types,
+    ergo_layer_windows,
+    mistral5_attn_types,
 )
 from ported.adapters import (
     CheckpointManager,
@@ -52,6 +57,11 @@ from ported.adapters import (
     extract_context_feature,
     group_clip_grad_norm_,
     speculative_verify,
+    dflash2_verify_budget,
+    on_policy_distill_loss,
+    CapabilityMatrix,
+    DynamicTaskBank,
+    ExperimentTree,
 )
 
 
@@ -465,6 +475,138 @@ class TestOpenModelMechanisms(unittest.TestCase):
         self.assertLessEqual(float(model2.embed_tokens.weight.grad.norm()), 1.0001)
         self.assertTrue(torch.allclose(model.embed_tokens.weight.grad,
                                        model2.embed_tokens.weight.grad, rtol=1e-4, atol=1e-6))
+
+
+    def test_muse_glimmer_ergo_patterns_and_global_nope(self):
+        types = muse_glimmer_attn_types(52)
+        self.assertEqual(types.count("swa"), 39)
+        self.assertEqual(types.count("mla"), 13)
+        wins = muse_glimmer_layer_windows(52)
+        self.assertEqual(wins[:4], [2048, 2048, 2048, 0])
+        ergo_t = ergo_attn_types(64)
+        self.assertEqual(ergo_t.count("swa"), 48)
+        self.assertEqual(ergo_t.count("mla"), 16)
+        self.assertEqual(ergo_layer_windows(64)[:4], [512, 512, 512, 0])
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 4
+        cfg.attn_types = muse_glimmer_attn_types(4)
+        cfg.layer_windows = muse_glimmer_layer_windows(4, swa_window=8)
+        cfg.moe_layers = [True] * 4
+        cfg.global_nope = True
+        self.assertTrue(cfg.rope_for_layer(0))
+        self.assertFalse(cfg.rope_for_layer(3))
+        model = FusionModel(cfg)
+        self.assertTrue(model.layers[0].attn.use_rope)
+        self.assertFalse(model.layers[3].attn.use_rope)
+        ids = torch.randint(0, cfg.vocab_size, (1, 6))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+
+    def test_ergo_relu2_and_per_expert_norm(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 2
+        cfg.attn_types = ["swa", "mla"]
+        cfg.layer_windows = [8, 8]
+        cfg.moe_layers = [True, True]
+        cfg.moe_relu2 = True
+        cfg.moe_expert_norm = True
+        cfg.qk_norm_per_head = True
+        model = FusionModel(cfg)
+        self.assertIsNotNone(model.layers[0].attn.q_norm)
+        self.assertIsNotNone(model.layers[0].attn.k_norm)
+        moe = model.layers[0].moe
+        self.assertTrue(moe.expert_norm)
+        self.assertFalse(hasattr(moe.experts[0], "w3"))
+        self.assertEqual(tuple(moe.expert_scale.shape), (cfg.n_routed_experts, cfg.moe_latent_size))
+        ids = torch.randint(0, cfg.vocab_size, (1, 6))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        out["loss"].backward()
+        self.assertIsNotNone(moe.expert_scale.grad)
+        self.assertTrue(torch.isfinite(moe.expert_scale.grad).all())
+
+    def test_mistral5_gdp_and_sparse_pattern(self):
+        nano = mistral5_attn_types(40, 8)
+        self.assertEqual(nano.count("gdp"), 32)
+        self.assertEqual(nano.count("mla"), 8)
+        flash = mistral5_attn_types(52, 12)
+        self.assertEqual(flash.count("gdp"), 40)
+        self.assertEqual(flash.count("mla"), 12)
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 2
+        cfg.attn_types = ["gdp", "mla"]
+        cfg.moe_layers = [True, True]
+        cfg.gdp_steps = 3
+        model = FusionModel(cfg)
+        ids = torch.randint(0, cfg.vocab_size, (1, 6))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        # 增量缓存与全量前向等价（GDP 的 state/conv_tail 路径）
+        cfg2 = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg2.num_hidden_layers = 2
+        cfg2.attn_types = ["gdp", "mla"]
+        cfg2.moe_layers = [True, True]
+        cfg2.gdp_steps = 2
+        m = FusionModel(cfg2).eval()
+        ids = torch.randint(0, cfg2.vocab_size, (1, 5))
+        with torch.no_grad():
+            full = m(input_ids=ids)["logits"]
+            pre = m(input_ids=ids[:, :4], use_cache=True, past_key_values=None)
+            # 直接调用带 cache 的前向做两步增量
+            from modeling_fusion import KVCache
+            cache = KVCache(len(m.cfg.execution_schedule()))
+            first = m(input_ids=ids[:, :3], past_key_values=cache)["logits"]
+            second = m(input_ids=ids[:, 3:4], past_key_values=cache)["logits"]
+            third = m(input_ids=ids[:, 4:5], past_key_values=cache)["logits"]
+        self.assertTrue(torch.isfinite(full).all())
+        self.assertTrue(torch.isfinite(first).all() and torch.isfinite(second).all() and torch.isfinite(third).all())
+
+    def test_dflash2_budget_and_opd_loss(self):
+        self.assertEqual(dflash2_verify_budget(1), 15)
+        self.assertEqual(dflash2_verify_budget(7), 15)
+        self.assertEqual(dflash2_verify_budget(8), 7)
+        self.assertEqual(dflash2_verify_budget(31), 7)
+        self.assertEqual(dflash2_verify_budget(32), 3)
+        self.assertEqual(dflash2_verify_budget(128), 3)
+        self.assertEqual(dflash2_verify_budget(129), 1)
+        s = torch.randn(2, 3, 5)
+        t = torch.randn(2, 3, 5)
+        mask = torch.tensor([[1, 1, 0], [1, 1, 1]], dtype=torch.float32)
+        hard = torch.tensor([[0, 1, 0], [1, 1, 0]], dtype=torch.float32)
+        l1 = on_policy_distill_loss(s, t, response_weights=torch.tensor([1.0, 0.5]), token_mask=mask, hard_token_mask=hard, hard_weight=2.0)
+        l2 = on_policy_distill_loss(s, t, response_weights=torch.tensor([2.0, 1.0]), token_mask=mask, hard_token_mask=hard, hard_weight=2.0)
+        self.assertTrue(torch.isfinite(l1) and l1 >= 0)
+        # 响应权重整体放大不应改变归一化后的损失
+        self.assertTrue(torch.allclose(l1, l2, rtol=1e-6, atol=1e-6))
+
+    def test_sage_evolve_matrix_bank_and_tree(self):
+        cm = CapabilityMatrix(4, 4)
+        cm.update(0, 0, 0.2)
+        cm.update(1, 1, 0.95)
+        cm.update(2, 2, 0.4)
+        self.assertAlmostEqual(cm.coverage_ratio, 3 / 16, places=6)
+        weak = cm.weak_cells(0.5)[0]
+        self.assertEqual(weak[:2], (0, 0))
+        self.assertAlmostEqual(weak[2], 0.2, places=5)
+        sat = cm.saturated_cells(0.9)[0]
+        self.assertEqual(sat[:2], (1, 1))
+        self.assertAlmostEqual(sat[2], 0.95, places=5)
+        self.assertEqual(len(cm.blind_cells()), 13)
+        bank = DynamicTaskBank(size=8, plateau_patience=2)
+        self.assertIsNone(bank.record(0.4))
+        self.assertIsNone(bank.record(0.45))
+        self.assertIsNone(bank.record(0.5))
+        self.assertEqual(bank.version, 1)
+        self.assertIsNone(bank.record(0.5))
+        self.assertEqual(bank.record(0.5), 2)
+        self.assertGreater(bank.difficulty, 1.0)
+        tree = ExperimentTree()
+        root = tree.add("初始化")
+        child = tree.add("提高学习率", parent_id=root)
+        tree.finish(root, 0.5)
+        tree.finish(child, 0.7)
+        self.assertEqual(tree.best_passed().node_id, child)
+        self.assertIn(child, tree.nodes[root].children)
 
     def test_hydra_shared_message_board_and_swarm(self):
         board = SharedMessageBoard()

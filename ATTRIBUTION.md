@@ -87,3 +87,19 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 | QSA 4-token 块索引官方细节对照 | Qwen4-35B-A3B（Apache-2.0） | Apache-2.0 | `modeling_fusion.py::DSIndexer._qsa_block_select` 无 mask 快速路径 |
 
 仅记录未并入：Zen 7（Apache-2.0，Loop-LoRA/PLE overlay）、Theta 3B（MIT，权重空间编解码）、Molmo 3（Apache-2.0，3D pointing）、Tucano 3（Apache-2.0，葡萄牙语配方）、gpt-oss-safeguard（Apache-2.0，安全分类）。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)。
+
+
+## 2026-12-26 R3 追加：Muse Glimmer 1.5 / Amazon Ergo / Mistral 5 / Nanbeige / Sage-Evolve
+
+| 机制 | 来源 | 上游许可 | 本仓库落点 |
+|---|---|---|---|
+| 4:1 局部 SWA-2048 / 全局 NoPE 配比 | Muse Glimmer 1.5（Meta，2026-12-18） | Apache-2.0 | `modeling_fusion.py::muse_glimmer_attn_types`、`muse_glimmer_layer_windows`、`global_nope` |
+| DFlash2 按批验证预算（15/7/3/1） | Muse Glimmer 1.5 / vLLM DFlash2 调度 | Apache-2.0（模型） | `ported/adapters/speculative.py::dflash2_verify_budget` |
+| 3:1 SWA-512 / 全局 NoPE 配比 | Amazon Ergo（Amazon，2026-12-01） | Amazon Ergo Open-Weights License（机制参考） | `ergo_attn_types`、`ergo_layer_windows`、`global_nope` |
+| 非门控 ReLU² 专家、每专家输出 RMSNorm+缩放 | Amazon Ergo | 同上 | `Expert(non_gated_relu2=...)`、`FusionConfig.moe_relu2`、`moe_expert_norm` |
+| 逐头 Q/K RMSNorm | Amazon Ergo | 同上 | `FusionConfig.qk_norm_per_head`、`MLAttention.q_norm/k_norm` |
+| Gated DeltaProduct（每 token 3 次更新） | Mistral 5 Nano/Flash preview（Mistral AI + NVIDIA，2026-12-17） | Mistral 5 Ecosystem（修改版 MIT） | `GatedDeltaProduct`、`gdp_steps`、`mistral5_attn_types` |
+| On-Policy Distillation 响应/困难 turn 加权 | Nanbeige4.3-3B（Nanbeige Lab，2026-12-09） | Apache-2.0 | `ported/adapters/losses.py::on_policy_distill_loss` |
+| 黑盒动态观测、能力矩阵、动态题库、实验树 | Sage-Evolve-35B（上海 AI Lab） | MIT | `ported/adapters/self_evolve.py` |
+
+仅记录未并入：Nemotron-Labs Cascade-3（OpenMDW-1.1，仅配方）、ZAYA1.5-8B-Diffusion（Apache-2.0）、OpenEuroLLM Prelude 9B（Apache-2.0）、Bienenelfe-Mini（Apache-2.0）、Nemotron 3.5 Decision 8B（OpenMDW-1.1）、EmbeddingGemma for Biomedicine（HAI-DEF）、Ling-3.2-Flash（MIT，与 3.3 同族）。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md)。

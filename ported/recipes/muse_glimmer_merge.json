@@ -1,0 +1,33 @@
+{
+  "updated": "2026-12-26",
+  "model": "Muse Glimmer 1.5 (Meta Superintelligence Labs)",
+  "license": "Apache-2.0",
+  "release": "2026-12-18",
+  "params": "29.6B dense multimodal (incl. ~1.8B ViT-G/14); DFlash2 drafter ~2.8B / 5 layers",
+  "config_patch": {
+    "num_hidden_layers": 52,
+    "attn_types_helper": "muse_glimmer_attn_types(52) -> 39 swa + 13 mla",
+    "layer_windows_helper": "muse_glimmer_layer_windows(52, swa_window=2048)",
+    "global_nope": true,
+    "use_rope": true,
+    "head_wise_gate": true,
+    "sliding_window": 2048,
+    "max_position_embeddings": 1048576
+  },
+  "architecture": {
+    "attention_pattern": "[local, local, local, global] x 13",
+    "local_window": 2048,
+    "gqa": "32 Q / 2 KV",
+    "rope": "local layers only",
+    "gated_attention_output": true
+  },
+  "dflash2": {
+    "drafter_layers": 5,
+    "max_verify_by_batch": "1-7:15, 8-31:7, 32-128:3, >128:1",
+    "helper": "ported.adapters.speculative.dflash2_verify_budget"
+  },
+  "notes": [
+    "不修改 config_ollama_4060.json；head_wise_gate 与 BlockDraftHead 为已有实现。",
+    "厂商自报 DeepSWE v1.1 74.1（xhigh），未独立复现。"
+  ]
+}

@@ -49,3 +49,7 @@ python3 distill_qw.py --teacher-config config.json \
 - 适配器：`ported/adapters/distill.py`（`Distiller`，继承 `Trainer` 复用 WSD/checkpoint/梯度累积）
 - 单测：`python3 -m unittest discover -s ported/tests -q`（含 `test_distiller_freezes_teacher_and_updates_student`）
 - 当前仓库不包含任何教师或学生权重。
+
+### 可选 OPD 响应/困难 turn 加权（Nanbeige4.3-3B 参考）
+
+`ported.adapters.losses.on_policy_distill_loss` 在逐 token KL 基础上叠加响应级回报权重、token mask 与困难 turn 加权，可在自定义蒸馏循环中替换裸 KL；不改变默认 `Distiller` 行为。

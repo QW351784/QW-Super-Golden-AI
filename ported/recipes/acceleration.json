@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-26",
+  "updated": "2026-12-26-R3",
   "items": [
     {
       "name": "linear_attention_hybrid",
@@ -502,6 +502,132 @@
       ],
       "qw_status": "documented_only",
       "note": "葡萄牙语适配数据配方，不是新架构"
+    },
+    {
+      "name": "muse_glimmer_4to1_local_global",
+      "layer": "architecture",
+      "source": [
+        "Muse Glimmer 1.5（Meta，Apache-2.0）"
+      ],
+      "qw_status": "helpers_added",
+      "note": "52 层 = 39 SWA(2048)+13 全局；muse_glimmer_attn_types / layer_windows"
+    },
+    {
+      "name": "ergo_3to1_swa512_global_nope",
+      "layer": "architecture",
+      "source": [
+        "Amazon Ergo（2026-12-01）"
+      ],
+      "qw_status": "helpers_added",
+      "note": "64 层 = 48 SWA(512 RoPE)+16 全局 NoPE；ergo_attn_types / layer_windows + global_nope"
+    },
+    {
+      "name": "ergo_relu2_expert_rmsnorm",
+      "layer": "architecture",
+      "source": [
+        "Amazon Ergo"
+      ],
+      "qw_status": "implemented",
+      "note": "非门控 ReLU² 专家 + 每专家输出 RMSNorm/可学习缩放；moe_relu2 + moe_expert_norm"
+    },
+    {
+      "name": "ergo_per_head_qk_rmsnorm",
+      "layer": "architecture",
+      "source": [
+        "Amazon Ergo"
+      ],
+      "qw_status": "implemented",
+      "note": "所有注意力层逐头 Q/K RMSNorm；qk_norm_per_head"
+    },
+    {
+      "name": "mistral5_gated_deltaproduct",
+      "layer": "architecture",
+      "source": [
+        "Mistral 5 Nano/Flash preview"
+      ],
+      "qw_status": "implemented",
+      "note": "GatedDeltaProduct：每 token 3 次 Householder 更新再读一次；attn_types='gdp' + gdp_steps=3"
+    },
+    {
+      "name": "mistral5_shared_indexer_and_streams",
+      "layer": "architecture",
+      "source": [
+        "Mistral 5"
+      ],
+      "qw_status": "covered",
+      "note": "全查询头共享 indexer top-k 由 sparse.any(dim=1) 覆盖；3 残差流由 num_residual_streams=3 覆盖"
+    },
+    {
+      "name": "dflash2_verify_budget",
+      "layer": "speculative",
+      "source": [
+        "Muse Glimmer 1.5 / vLLM DFlash2"
+      ],
+      "qw_status": "implemented",
+      "note": "按 batch 1-7/8-31/32-128/>128 返回 15/7/3/1 验证预算"
+    },
+    {
+      "name": "nanbeige43_opd_loss",
+      "layer": "training",
+      "source": [
+        "Nanbeige4.3-3B（Apache-2.0）"
+      ],
+      "qw_status": "implemented",
+      "note": "on_policy_distill_loss：逐 token KL + 响应级回报权重 + 困难 turn 加权"
+    },
+    {
+      "name": "sage_evolve_observation",
+      "layer": "training",
+      "source": [
+        "Sage-Evolve-35B（MIT）"
+      ],
+      "qw_status": "adapter_implemented",
+      "note": "CapabilityMatrix / DynamicTaskBank / ExperimentTree"
+    },
+    {
+      "name": "zaya15_self_speculative_diffusion",
+      "layer": "speculative",
+      "source": [
+        "ZAYA1.5-8B-Diffusion（Apache-2.0）"
+      ],
+      "qw_status": "documented_only",
+      "note": "同一权重 masked diffusion 草稿块 + 同次前向自回归验证；现有 BlockDraftHead/speculative_verify 覆盖思路"
+    },
+    {
+      "name": "nemotron_cascade3_hybrid",
+      "layer": "architecture",
+      "source": [
+        "Nemotron-Labs Cascade-3（OpenMDW-1.1）"
+      ],
+      "qw_status": "recipe_only",
+      "note": "52 层=23 Mamba-2+23 MoE+6 注意力；6 层 KV 约 6KiB/token"
+    },
+    {
+      "name": "bienenelfe_mini_moe",
+      "layer": "architecture",
+      "source": [
+        "Bienenelfe-Mini（Apache-2.0）"
+      ],
+      "qw_status": "documented_only",
+      "note": "11.9B/0.65B 英德 MoE，262K；仅记录"
+    },
+    {
+      "name": "nemotron35_decision",
+      "layer": "adapter",
+      "source": [
+        "Nemotron 3.5 Decision 8B"
+      ],
+      "qw_status": "documented_only",
+      "note": "双向注意力 + 单次前向选项概率打分；专用决策头暂不并入"
+    },
+    {
+      "name": "prelude9b_open_recipe",
+      "layer": "data",
+      "source": [
+        "OpenEuroLLM Prelude 9B"
+      ],
+      "qw_status": "documented_only",
+      "note": "9B 稠密，10T token/35 语言全流程开放；仅记录"
     }
   ]
 }
