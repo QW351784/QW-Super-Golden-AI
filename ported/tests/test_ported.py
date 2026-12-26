@@ -42,6 +42,7 @@ from ported.adapters import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
     DFly2Drafter,
+    Distiller,
     DFly2DraftLayer,
     HyMemoryLite,
     build_dspark_draft_ids,
@@ -362,6 +363,29 @@ class TestOpenModelMechanisms(unittest.TestCase):
                                        "handler": lambda t: f"已处理:{t}"},
         )
         self.assertEqual(sub.run("主任务")["answer"], "已处理:子任务")
+
+    def test_distiller_freezes_teacher_and_updates_student(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        torch.manual_seed(3)
+        teacher = FusionModel(cfg).eval()
+        student = FusionModel(cfg)
+        teacher_before = {k: v.detach().clone() for k, v in teacher.state_dict().items()}
+        student_before = {k: v.detach().clone() for k, v in student.state_dict().items()}
+        ds = SyntheticTokenDataset(vocab_size=cfg.vocab_size, seq_len=8, size=8, seed=2)
+        loader = make_dataloader(ds, batch_size=2, shuffle=False)
+        tcfg = TrainConfig(total_steps=1, warmup_steps=0, stable_steps=0,
+                           log_every=1, device="cpu", csv_path=None)
+        distiller = Distiller(student, teacher, loader, tcfg,
+                              temperature=2.0, alpha=0.5, mtp_weight=0.1)
+        hist = distiller.fit()
+        self.assertEqual(len(hist), 1)
+        self.assertTrue(torch.isfinite(torch.tensor(hist[0]["loss"])))
+        self.assertTrue(torch.isfinite(torch.tensor(hist[0]["kd"])))
+        self.assertTrue(all(p.grad is None for p in teacher.parameters()))
+        self.assertTrue(all(torch.equal(teacher.state_dict()[k], v)
+                            for k, v in teacher_before.items()))
+        self.assertTrue(any(not torch.equal(student.state_dict()[k], v)
+                            for k, v in student_before.items()))
 
     def test_hydra_shared_message_board_and_swarm(self):
         board = SharedMessageBoard()

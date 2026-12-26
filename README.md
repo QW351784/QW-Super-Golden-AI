@@ -99,6 +99,7 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `test_forward.py` | 前向/反向/多模态注入/过拟合验证 |
 | `train_tiny.py` | 原始 tiny 过拟合验证，产出 `train_log.csv` |
 | `train_qw.py` | 移植层训练入口（WSD/checkpoint/数据/蒸馏组件） |
+| `distill_qw.py` | **蒸馏版入口**：完整版教师冻结 -> 4060 混合学生（logits KD + CE + MTP），说明见 `ported/DISTILL.md`、配方 `ported/recipes/distill_4060.json` |
 | `ported/` | 九家参考源码、适配器、训练配方与单测 |
 | `ATTRIBUTION.md` | 每个机制的来源与许可说明 |
 | `LICENSE` | Apache-2.0 |
@@ -124,6 +125,7 @@ python3 train_tiny.py
 - 1000×H100（40% MFU）约 **10 个月**；10000×H100 约 **1 个月**。
 - 权重约 5TB，1.05M KV cache 约 210GB（FP16，24 层 MLA），整机按 **5.2–5.5TB** 准备。
 - 推理建议 **48–64 张 H200/B200**；普通电脑无法加载，适合做教师模型，再蒸馏到 8B/14B 学生。
+- 本仓库同时含**完整版**（`config.json` 10T 教师骨架）与**蒸馏版**工具链（`distill_qw.py` + `ported/adapters/distill.py::Distiller` + `config_hybrid_4060_16g.json` 训练学生 + `config_ollama_4060.json` 锁定部署配置），详见 `ported/DISTILL.md`。
 
 ## 7. 移植层（ported/）
 

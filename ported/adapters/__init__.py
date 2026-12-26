@@ -10,6 +10,7 @@ from .losses import (
     modality_loss_weights,
 )
 from .trainer import TrainConfig, Trainer
+from .distill import Distiller
 from .memory import HyMemoryLite, MemoryAtom
 from .recursive_agent import (
     ContextBlock,
@@ -52,6 +53,7 @@ __all__ = [
     "modality_loss_weights",
     "TrainConfig",
     "Trainer",
+    "Distiller",
     "HyMemoryLite",
     "MemoryAtom",
     "ContextBlock",

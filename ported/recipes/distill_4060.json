@@ -1,0 +1,51 @@
+{
+  "updated": "2026-12-26",
+  "name": "QW 完整版 -> 蒸馏版（4060 混合学生）",
+  "teacher": {
+    "config": "config.json",
+    "params": "10028.63B total / 877.99B active",
+    "role": "10T 参考骨架（或任意同词表已训练教师）",
+    "frozen": true
+  },
+  "student": {
+    "train_config": "config_hybrid_4060_16g.json",
+    "params": "14.77B total / 1.15B active",
+    "deploy_config": "config_ollama_4060.json",
+    "deploy_params": "14.789B total / 1.234B active",
+    "note": "config_ollama_4060.json 是 Ollama/llama.cpp 部署配置，不用于 FusionModel 训练；锁定参数不改。"
+  },
+  "loss": {
+    "type": "logits_kd_plus_ce_plus_mtp",
+    "temperature": 2.0,
+    "alpha_ce": 0.5,
+    "kl_weight": 0.5,
+    "mtp_weight": 0.1,
+    "vocab_match_required": 256000
+  },
+  "schedule": {
+    "optimizer": "AdamW",
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "weight_decay": 0.1,
+    "lr": 1e-4,
+    "lr_schedule": "WSD",
+    "warmup_steps": 2000,
+    "stable_ratio": 0.8,
+    "min_lr_ratio": 0.1,
+    "clip_grad": 1.0
+  },
+  "stages": [
+    {"name": "text_kd", "seq_len": 8192, "note": "logits KD + CE + MTP 0.1"},
+    {"name": "long_context", "seq_len": "8192 -> 32768 -> 128000", "note": "上下文课程"},
+    {"name": "multimodal", "note": "文本稳定后再加视觉/音频"}
+  ],
+  "entry": "distill_qw.py",
+  "adapter": "ported/adapters/distill.py::Distiller",
+  "locked_deploy_budget": {
+    "vram_gb": 7.89,
+    "gpu_total_gb": 7.1396,
+    "ram_ai_gb": 10.234,
+    "context_tokens": 170929,
+    "weight_4bit_gb": 8.3185
+  }
+}
