@@ -78,6 +78,20 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R13 已落地（同能力、零接口变化；推理原地 scan/conv、分块 norm1 与残差缓冲复用）
+
+> 仍保持锁定 `config.json`、参数量、对象、KV cache 完整历史语义与形状、显存/内存预算口径不变；没有新增内存/显存预算，也没有裁剪或改写 KV cache。原地/分块复用只在 `torch.no_grad()` 推理启用，训练与求梯度路径保持原 out-of-place 自动微分；`input_norm` 为可选参数，默认 `None` 完全兼容旧调用。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R13-1 | **Mamba-2 scan 推理块内原地写回** | `chunked_mamba2_scan` 新增推理原地分支（`no_grad` 且各张量 dtype 一致）：`dt*xc` 后原地除 `P`，`cumsum` 结果直接 `add_(state)`、`mul_(P)`、`mul_(Cc)`；`D*xc` 直接写入预分配 `y` 切片再 `add_(st)`，去掉每块多份 `[B,C,H,P]` 临时量；块尾 `state` 仍独立 clone，训练/求梯度走原 out-of-place 分支 | 默认配置块 scan（B=1、C=64、H=64、P=256、fp16）每块少约 **2 MiB** 级中间量，输出/state 与训练路径及 R12 对照误差 **0**；单测覆盖输入/初始 state 不被原地修改与 state 独立存储 |
+| R13-2 | **depthwise 因果卷积长块不再拼接 tail + 整段输入** | `_depthwise_causal_conv` 在已有 `conv_tail` 且 `t>1`、标准因果卷积时，先对块输入做左侧 padding 卷积，再只用 `tail + x 前缀` 重算前 `k-1` 个输出并直接构造新 tail；同时修复首块长度 `< k-1` 时 `conv_tail` 未左侧补零导致后续分块卷积形状错误的边界问题 | 默认 Mamba-2 层（d_inner=16384、4096 token、fp16）单次卷积不再同时保留拼接输入与卷积输出两份约 **128 MiB** 缓冲（峰值约少 **128 MiB**）；Delta 层（hidden=8192）约少 **64 MiB**。kernel=4/3/1、含 bias/无 bias、含 t=1 与短首块的任意分块对照误差 <1e-5 |
+| R13-3 | **FusionBlock 推理把 norm1 下沉到注意力/序列层并按块归一化 + 复用注意力输出作残差缓冲** | `FusionBlock.forward` 推理不再先算整段 `self.norm1(x)`，而是把原始 `x` 与 `input_norm=self.norm1` 传给 `MLAttention` / `DeltaNet` / `GDP` / `Mamba2Block`；分块路径在块内对 `[B,chunk,H]` 归一化，非分块路径在入口归一化；注意力返回后执行 `attn_out.add_(x)`，直接复用注意力输出张量作为第一段残差结果，随后仍走 R12 的 MoE/Dense `add_into_residual` | 默认 170,929 上下文、fp16、hidden=8192 下，分块路径每层不再落整段 norm1 激活约 **2.61 GiB**，同时不再为 `x + attn_out` 分配新残差张量约 **2.61 GiB**（单层合计最多约 **5.22 GiB**；非分块路径仍省残差复用的一份）。合成对照（hidden=1024、T=16384、chunk=2048、fp32、sink+indexer）：MLA `norm_in` 峰值 RSS **435.2 -> 379.1 MiB（-12.9%）**、耗时 **1240 -> 909 ms（约 -27%）**；单测用 hook 验证分块推理时 norm1 输入长度均小于整段 T，且复用缓冲输出与参考一致 |
+| R13-4 | **MLA 分块滑窗快路径：块内 norm + 单次 kv_b 投影 + 跨块共享窗口缓存** | `MLAttention._forward_chunked_window` 新增 `input_norm`，把 norm1 放进块循环；取消 `split_kv` 的两份按 head 权重复制（`wk/wv`），每块直接单次 `kv_b_proj`；`_attend_windowed(..., keep_cache, sdpa_cache)` 让 4096 块之间复用满块掩码、sink 偏置与带零槽 k/v 缓冲；缓存 idx_k 前保留 `xc`，完成后再释放 | 默认配置 fp16 下不再保留 `wk+wv` 临时权重约 **96 MiB**（kv_lora=4096、H=64、nope=64、v=128）；单块 4096 token 的 k/v 相关活跃由约 **224 MiB 降到 160 MiB（少约 64 MiB）**；跨块不再重复分配/清零窗口掩码与 sink 零槽缓冲。tiny 长分块对照 logits 最大误差 **5.72e-6**、缓存状态误差 0～**4.77e-7**、decode logits 误差 **1.91e-6** |
+| R13-5 | **长序列模块统一 `input_norm` 接口** | `MLAttention.forward`、`GatedDeltaNet.forward/_forward_chunked_inference`、`GatedDeltaProduct.forward`、`Mamba2Block.forward/_forward_chunked_inference` 增加可选 `input_norm=None`；非分块/单 token 解码在入口应用，分块推理在每块先 norm 后卷积/投影，conv tail 仍保存上一块归一化输入尾部，数值语义不变 | 与 FusionBlock 联动避免各层整段 norm1；默认 tiny no_grad logits、grad logits、训练 loss、全部参数梯度、cache prefill/decode 输出及 cache k/v/idx_k/state/conv_tail 与 R12 误差均为 **0**；长分块路径误差见 R13-4 |
+
+**R13 验证**：74 项单测全部通过（新增 4 项：Mamba scan 原地分支与 grad 路径对照、depthwise conv 分块 tail 与完整序列对照（含 kernel=1/3/4、bias、短首块）、MLA `input_norm` 分块与整段对照、FusionBlock norm1 分块 hook 与注意力输出缓冲复用）；`test_forward.py` 通过（145 个参数张量有梯度、30 步 loss 31.709 -> 0.000、多模态前向 OK）；参数统计仍为总参 **10028.63B**、纯文本激活 **877.99B**、含视觉/音频/MTP **880.27B**；`ported/bench_fast_paths.py` 10 组基准正常。R13 与 R12 参考源码 `/tmp/modeling_fusion_r12.py` 对照：默认 tiny 的 no_grad logits、启用梯度 logits、训练 loss、全部参数梯度、缓存 prefill/decode 输出及全部 cache 状态最大误差均为 **0**；长分块路径（T=300、chunk=64、window=12、sink=True）no-cache/cache logits 最大误差 **5.72e-6**、decode logits **1.91e-6**、各层 cache state/conv_tail/k/v/idx_k 误差 **0～4.77e-7**；`inputs_embeds` 未被原地修改。合成独立进程峰值 RSS（fp32）：Mamba-2 块（hidden=512、T=32768）约 **518 -> 492 MiB（-5%）**，DeltaNet（hidden=512、T=32768）约 **463 -> 411 MiB（-11%）**，MLA+norm（hidden=1024、T=16384、chunk=2048、sink+indexer）**435 -> 379 MiB（-13%）** 且耗时 -27%；KV cache 形状/历史长度/锁定配置/预算口径均未改动。
+
 ## 4. 2026-12-27 R12 已落地（同能力、零接口变化；推理残差融合 + 分块窗口 MLA prefill + RoPE 临时量压缩）
 
 > 仍保持锁定 `config.json`、参数量、对象、KV cache 完整历史语义与形状、显存/内存预算口径不变；没有新增内存/显存预算，也没有裁剪或改写 KV cache。分块、原地累加与滚动尾窗只在 `torch.no_grad()` 推理启用，训练/求梯度保持原 out-of-place 自动微分路径。`inputs_embeds` 由调用方传入时仍先 clone 保护，不会被原地残差写回污染。

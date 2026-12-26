@@ -15,6 +15,7 @@ from modeling_fusion import (
     DSIndexer,
     Engram,
     Expert,
+    FusionBlock,
     FusionConfig,
     FusionModel,
     GatedDeltaNet,
@@ -26,6 +27,7 @@ from modeling_fusion import (
     RotaryEmbedding,
     apply_rotary,
     apply_rotary_inplace,
+    _depthwise_causal_conv,
     chunked_gated_delta_rule,
     chunked_mamba2_scan,
 )
@@ -674,6 +676,157 @@ class TestFastPaths(unittest.TestCase):
         self.assertLessEqual(
             st.untyped_storage().nbytes(), st.numel() * st.element_size()
         )
+
+    def test_r13_mamba_scan_inplace_matches_grad_path(self):
+        torch.manual_seed(0)
+        b, t, h, p = 2, 70, 4, 8
+        xc = torch.randn(b, t, h, p)
+        dt = torch.rand(b, t, h) * 0.1 + 0.01
+        A = -torch.rand(h)
+        Cc = torch.randn(b, t, h)
+        D = torch.ones(h)
+        state0 = torch.randn(b, h, p) * 0.1
+        xc0, dt0, cc0, st0 = xc.clone(), dt.clone(), Cc.clone(), state0.clone()
+        with torch.no_grad():
+            y_fast, st_fast = chunked_mamba2_scan(
+                xc, dt, A, Cc, D, chunk_size=16, state=state0
+            )
+            y_fast2, st_fast2 = chunked_mamba2_scan(
+                xc, dt, A, Cc, D, chunk_size=16
+            )
+        with torch.enable_grad():
+            y_ref, st_ref = chunked_mamba2_scan(
+                xc.clone(), dt.clone(), A, Cc.clone(), D, chunk_size=16, state=state0.clone()
+            )
+        self.assertLess((y_fast - y_ref).abs().max().item(), 1e-5)
+        self.assertLess((st_fast - st_ref).abs().max().item(), 1e-5)
+        self.assertEqual(y_fast.shape, y_ref.shape)
+        self.assertEqual(y_fast2.shape, (b, t, h, p))
+        # 推理原地分支不能改动调用方输入和初始状态。
+        for got, ref in ((xc, xc0), (dt, dt0), (Cc, cc0), (state0, st0)):
+            self.assertTrue(torch.equal(got, ref))
+        self.assertTrue(st_fast.is_contiguous())
+        self.assertLessEqual(
+            st_fast.untyped_storage().nbytes(), st_fast.numel() * st_fast.element_size()
+        )
+
+    def test_r13_depthwise_conv_tail_chunked_matches_full(self):
+        torch.manual_seed(0)
+        b, t, d = 2, 23, 6
+        x_full = torch.randn(b, t, d)
+        for ksz, bias in ((4, True), (3, False), (1, True)):
+            conv = torch.nn.Conv1d(d, d, ksz, groups=d, padding=ksz - 1, bias=bias)
+            # 整段因果卷积参考：左侧补 k-1 个零，再取前 t 个位置。
+            ref = F.silu(F.conv1d(
+                x_full.transpose(1, 2), conv.weight, conv.bias,
+                padding=ksz - 1, groups=d,
+            )[:, :, :t]).transpose(1, 2)
+            # 分成多种长度（含 t=1 与 tail 不足 k-1 的块），连续推进 tail 状态。
+            parts, pos = [], 0
+            for length in (2, 1, 5, 3, 7, 5):
+                if pos >= t:
+                    break
+                end = min(t, pos + length)
+                parts.append((pos, end))
+                pos = end
+            if pos < t:
+                parts.append((pos, t))
+            past = {}
+            outs = []
+            with torch.no_grad():
+                for start, end in parts:
+                    outs.append(_depthwise_causal_conv(conv, x_full[:, start:end], past))
+            got = torch.cat(outs, dim=1)
+            self.assertLess((got - ref).abs().max().item(), 1e-5)
+            ktail = min(ksz - 1, t)
+            if ktail > 0:
+                self.assertTrue(
+                    torch.allclose(past["conv_tail"], x_full[:, -ktail:].transpose(1, 2))
+                )
+            else:
+                self.assertEqual(past["conv_tail"].shape[-1], 0)
+
+    def test_r13_mla_input_norm_chunked_matches_full(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.sliding_window = 8
+        cfg.index_topk = 16
+        cfg.attention_sink = True
+        cfg.qk_norm_per_head = True
+        attn = MLAttention(cfg, 0, None, use_indexer=False, window=8, use_rope=False).eval()
+        norm = RMSNorm(cfg.hidden_size).eval()
+        x = torch.randn(2, 37, cfg.hidden_size)
+        x0 = x.clone()
+        old_chunk = attn._INFER_CHUNK_TOKENS
+        try:
+            with torch.no_grad():
+                attn._INFER_CHUNK_TOKENS = 10
+                y_chunk = attn(x, None, None, input_norm=norm)
+                attn._INFER_CHUNK_TOKENS = 10 ** 9
+                y_full = attn(norm(x), None, None)
+        finally:
+            attn._INFER_CHUNK_TOKENS = old_chunk
+        self.assertTrue(torch.equal(x, x0))
+        self.assertLess((y_chunk - y_full).abs().max().item(), 1e-5)
+
+    def test_r13_fusion_block_chunked_norm_and_attn_output_reuse(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.num_hidden_layers = 1
+        cfg.attn_types = ["mla"]
+        cfg.moe_layers = [False]
+        cfg.first_k_dense_replace = 1
+        cfg.sliding_window = 8
+        cfg.index_topk = 16
+        cfg.attention_sink = True
+        cfg.qk_norm_per_head = True
+        cfg.index_reuse_enabled = False
+        cfg.qsa_block_topk = 0
+        cfg.engram_layer_ids = []
+        cfg.mtp_num_layers = 0
+        block = FusionBlock(cfg, 0, None).eval()
+        x = torch.randn(2, 37, cfg.hidden_size)
+        x0 = x.clone()
+        rot = RotaryEmbedding(cfg.qk_rope_head_dim, cfg.max_position_embeddings,
+                              cfg.rope_theta, cfg.yarn_factor)
+        cos, sin = rot(torch.arange(37).unsqueeze(0).expand(2, -1))
+        seen_norm1_tokens = []
+        hook = block.norm1.register_forward_pre_hook(
+            lambda _m, inp: seen_norm1_tokens.append(int(inp[0].shape[1]))
+        )
+        old_chunk = MLAttention._INFER_CHUNK_TOKENS
+        try:
+            with torch.no_grad():
+                MLAttention._INFER_CHUNK_TOKENS = 10
+                fast = block(x, cos=cos, sin=sin)
+        finally:
+            hook.remove()
+            MLAttention._INFER_CHUNK_TOKENS = old_chunk
+        self.assertTrue(torch.equal(x, x0))
+        # 分块推理时 norm1 不得先对整段 [B,T,H] 求值。
+        self.assertTrue(seen_norm1_tokens)
+        self.assertLess(max(seen_norm1_tokens), 37)
+        with torch.no_grad():
+            ref_attn = block.attn(block.norm1(x), cos=cos, sin=sin)
+            ref_x = x + ref_attn
+            ref = block.moe.add_into_residual(ref_x, block.norm2)
+        self.assertLess((fast - ref).abs().max().item(), 1e-5)
+
+        # 直接验证 FusionBlock 复用注意力输出张量作为第一段残差缓冲。
+        dummy = torch.randn_like(x)
+        expected_res = dummy + x
+        expected = expected_res + block.moe(block.norm2(expected_res))
+        class _DummyAttn(torch.nn.Module):
+            def forward(self, *a, **kw):
+                return dummy
+
+        block.attn = _DummyAttn()
+        with torch.no_grad():
+            ret = block(x.clone())
+        self.assertIs(ret, dummy)
+        self.assertLess((ret - expected).abs().max().item(), 1e-5)
+
+
 
 
 if __name__ == "__main__":
