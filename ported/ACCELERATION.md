@@ -78,6 +78,21 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R10 已落地（同能力、零接口变化；继续压缩 prefill / 推理活跃张量与拷贝）
+
+> KV cache 仍保持完整历史语义与形状，未裁剪、未改写；配置、锁定预算口径、参数量与模型能力不变。R10 的原地分支只在 `torch.no_grad()` 推理下启用，训练/求梯度路径继续走原 out-of-place 写法。与 R9 逐项对照：no_grad logits、grad-enabled logits、训练 loss、全部参数梯度、预填充/增量 KV cache 最大误差均为 **0**。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R10-1 | MLA 推理原地 RoPE + 提前释放输入 | 推理分支 `apply_rotary_inplace` 把旋转直接写回 `q[..., :rope_dim]` / `k[..., :rope_dim]`，不再 `cat` 新 q/k；cos/sin 对齐 q/k dtype；无 mask 窗口快路径在 q/kv 投影后提前算 gate 与缓存 idx_k 并 `del x` 释放 norm1 输入 | 默认 24 个 MLA 层、170,929 上下文按 fp16 计，单层不再分配新 q + 新 k 两份整段各 2.61 GiB（合计 **5.21 GiB**），并去掉每段 1.30 GiB 的旋转分量临时量；同时避免 fp16/bf16 下 RoPE 把 q/k 提升为 float32（此前 fp16 MLA 会因 dtype 不一致报错）。`del x` 再少一份 2.61 GiB 的输入激活常驻 |
+| R10-2 | 滑窗注意力零拷贝输出布局 + 掩码复用 + 推理原地门控 | `_attend_windowed` 新增可选 `out_bt=[B,T,H,V]` 输出缓冲，块结果直接写入并 `reshape` 视图交给 `o_proj`；推理门控 `out.mul_(g)` 原地；块掩码按 `(ql,kspan,offset)` 复用；attention 完成后 `del q,k,v,k_all,v_all` 再进 `o_proj` | 去掉 `[B,H,T,V] -> [B,T,H*V]` 整份转置拷贝与门控新结果各 **2.61 GiB**（单 MLA 层共 5.21 GiB 分配）；`q/k/v` 局部引用提前释放，v 视图不再拖着整份 `kv_b_proj` 3.91 GiB 缓冲进入输出投影；长上下文 prefill 不再每块重建 `arange` 掩码 |
+| R10-3 | Mamba-2 输入/投影缓冲释放、分段有限性检查、conv 原地 SiLU | 推理 `del x`；卷积后复制 `z/Cc/dt` 并 `del proj,xs` 释放整份 in_proj 输出（含未使用的 Bc）；scan 后 `del xc`、门控后 `del z,gate`；`chunked_mamba2_scan(..., return_finite=True)` 按 2048 token 分段检查有限性；`_depthwise_causal_conv` 推理时 `F.silu(..., inplace=True)` | 默认 24 个 Mamba-2 层、170,929 上下文 fp16、B=1 的活跃张量估算：单层峰值约 **31.36 -> 20.93 GiB（少约 10.43 GiB）**；不再生成整段 `[B,T,H,P]` 布尔有限性掩码 **2.61 GiB**（改为约 32 MiB 分段），conv SiLU 少一份 **5.21 GiB** 临时输出；输出/state 与 R9 误差 **0** |
+| R10-4 | DeltaNet / GDP 输入与投影释放、原地归一化、零拷贝输出 | 推理 `del x`、`del xc`；`F.normalize(..., out=...)` 原地归一化 q/k；`sigmoid_` 原地 beta/alpha；`chunked_gated_delta_rule(out_layout="bthd")` 与 GDP `[B,T,H,Dv]` 输出缓冲让 `reshape` 给 `o_proj` 零拷贝；分块/循环后 `del q,k,v,beta,alpha`；conv 原地 SiLU | 每个 Delta 层少一份输入+一份 conv 激活各 **2.61 GiB**、少 q/k 归一化副本各 **1.30 GiB**、少输出转置拷贝 **1.30 GiB**、少 conv SiLU 副本 **2.61 GiB**；GDP 层额外少 q+k+v 合计 **9.13 GiB** 常驻及输出转置拷贝 **1.30 GiB**；默认 48 个 Delta 层全部受益 |
+| R10-5 | MoE / Expert 推理内存链重排 | 推理 shared expert 先算（此时 routed 仍是 latent 1.30 GiB 而非 hidden 2.61 GiB），`del x`、`up(routed)` 后 `del routed` 再原地加 shared；`Expert` 推理 `F.silu(..., inplace=True)` / `relu+pow_` 原地、`gate.mul_(w3x)` 后 `del w3x,x`；专家循环每专家后 `del y` | 默认 94 个 MoE 层、170,929 上下文 fp16 估算，单层活跃张量峰值约 **13.05 -> 9.13 GiB（少约 3.91 GiB）**；Expert 中间量 [B,T,8200] 约 2.61 GiB 级副本不再叠加；输出与 R9 误差 **0** |
+| R10-6 | 残差流写回原地 + 层循环局部引用释放 + CPU RMSNorm 融合 | 推理 `GatedResidualStreams.write` 单流 `streams.add_(y)`、多流 `streams[target].add_(y)`（训练仍 clone/out-of-place）；`del y,x_in` 防上一层输出拖到下一层 forward 返回；外部 `inputs_embeds` 未被替换成新张量时先 clone 保护调用方输入；`RMSNorm` 在 CPU/CUDA 均优先 `F.rms_norm` | 每层少分配一份 `[B,T,H]` 流结果 **2.61 GiB**（默认 96 层），并避免上一层 y 跨下一层常驻一份 **2.61 GiB**；多流 S>1 省整份 `[S,B,T,H]` clone；CPU 上 fp16/bf16 不再显式生成 float32 归一化中间量；R10 后 `test_r10_inputs_embeds_not_mutated...` 验证 API 输入不变 |
+
+**R10 验证**：61 项单测全部通过（新增 3 项覆盖 `out_bt` 布局、`bthd`/`return_finite`、`inputs_embeds` 不变性与 fp16 MLA）；`test_forward.py` 通过；参数统计仍为总参 **10028.63B**、纯文本激活 **877.99B**、含视觉/音频/MTP **880.27B**；`ported/bench_fast_paths.py` 10 组基准正常。合成块独立进程峰值 RSS（hidden=512、T=8192、fp32）：MLA **239.3 -> 160.1 MiB（-33%）**、Mamba-2 **217.3 -> 177.1 MiB（-19%）**；同配置前向耗时 MLA 约 **221.7 -> 190.0 ms**、Mamba-2 约 **278.6 -> 264.1 ms**。
+
 ## 4. 2026-12-26 R9 已落地（同能力、零接口变化；只降 prefill/推理峰值内存与拷贝）
 
 > KV cache 保持 R8 的完整历史语义与形状，未做任何裁剪、改写或缓存口径变化；R9 只释放临时张量、复用原地预算并消除重复分配，所有数值/梯度与 R8 逐位一致（对照误差 0）。

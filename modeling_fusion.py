@@ -335,6 +335,7 @@ def chunked_mamba2_scan(
     Cc: torch.Tensor,
     D: torch.Tensor,
     chunk_size: int = 64,
+    return_finite: bool = False,
 ):
     """Mamba-2 对角循环的分块并行 scan（数学等价，仅把 T 次 Python 循环降为 T/chunk 次）。
 
@@ -360,6 +361,14 @@ def chunked_mamba2_scan(
             Cc[:, start:end].unsqueeze(-1) * st
             + D.view(1, 1, h, 1) * xc[:, start:end]
         )
+    if return_finite:
+        # 分段检查有限性：避免 torch.isfinite(y).all() 生成整段 [B,T,H,P] 布尔张量
+        # （默认 170,929 上下文 fp16 下约 2.61 GiB 临时峰值）；分段后仅约 32 MiB。
+        seg = 2048
+        finite = y.new_ones((), dtype=torch.bool)
+        for s in range(0, t, seg):
+            finite &= torch.isfinite(y[:, s:s + seg]).all()
+        return y, state, bool(finite)
     return y, state
 
 
@@ -396,8 +405,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        # PyTorch 2.4+ 的融合 RMSNorm：仅 CUDA 走单内核；CPU 保持原手写路径，避免小张量分发开销
-        if x.is_cuda and hasattr(F, "rms_norm"):
+        # PyTorch 2.4+ 融合 RMSNorm 在 CUDA/CPU 都可直接用：不再显式生成整份 float32
+        # 中间张量（大激活时 CPU 上可少一份 2x 峰值内存），数值与手写路径一致。
+        if hasattr(F, "rms_norm"):
             w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
             return F.rms_norm(x, (x.shape[-1],), w, self.eps)
         dtype = x.dtype
@@ -434,6 +444,29 @@ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
     cos = cos[:, None, :, :]
     sin = sin[:, None, :, :]
     return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
+
+
+def apply_rotary_inplace(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """推理专用：把 rotary 写回 x 的偶数/奇数位置，避免再分配一份完整的 q/k。
+
+    x 可以是 q[..., :rope_dim] / k[..., :rope_dim] 这样的切片视图；只要外部不再需要
+    旋转前的 x 即可原地写回（MLAttention 推理分支满足）。cos/sin 对齐到 x.dtype，
+    避免 fp16/bf16 推理时乘 float32 cos/sin 被提升成 float32 而白白翻倍。
+    """
+    dt = x.dtype
+    if cos.dtype != dt:
+        cos = cos.to(dtype=dt)
+    if sin.dtype != dt:
+        sin = sin.to(dtype=dt)
+    cos = cos[:, None, :, :]
+    sin = sin[:, None, :, :]
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    # 先完整算出两组结果再写回，避免原地覆盖影响另一组；与 apply_rotary 同序运算。
+    a = x1 * cos - x2 * sin
+    b = x1 * sin + x2 * cos
+    x1.copy_(a)
+    x2.copy_(b)
+    return x
 
 
 # ---------------------------------------------------------------------------
@@ -600,18 +633,22 @@ class MLAttention(nn.Module):
         bias[..., 0] = self.sink.to(q.dtype).view(1, h, 1)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
 
-    def _attend_windowed(self, q, k, v, position_offset: int, key_mask: Optional[torch.Tensor] = None):
+    def _attend_windowed(self, q, k, v, position_offset: int, key_mask: Optional[torch.Tensor] = None,
+                         out_bt: Optional[torch.Tensor] = None):
         """因果 + 滑窗掩码的分块 SDPA：每个 query 块只取可见 key 区间，数学等价。
 
         当 window 远小于历史长度时，把 O(T^2) 的全尺寸掩码/注意力降为每块
         O(block * (window + block))，解码单 token 时只读最后 window+1 个 key。
         key_mask 形如 [B,1,1,k_len]，只对 key 维做 padding 屏蔽，不展开 T×T。
+        out_bt 可选传入 [B,T,H,V] 输出缓冲：块结果直接按 [B,T,H,V] 写入，返回后
+        reshape 即视图，省掉 [B,H,T,V]->[B,T,H,V] 的整份转置拷贝。
         """
         b, h, t, _ = q.shape
         k_len = k.shape[2]
         block = max(1, min(t, int(self.window)))
         # 预分配输出并逐块写入，省掉各块输出 list + cat 的整份注意力输出二次拷贝
-        out = q.new_empty(b, h, t, v.shape[-1])
+        out = q.new_empty(b, h, t, v.shape[-1]) if out_bt is None else out_bt
+        keep_cache = {}
         for start in range(0, t, block):
             end = min(start + block, t)
             qs = position_offset + start
@@ -619,19 +656,38 @@ class MLAttention(nn.Module):
             k0 = max(0, qs - self.window)
             k1 = min(k_len, qe)
             if k1 <= k0:
-                out[:, :, start:end].zero_()
+                if out_bt is None:
+                    out[:, :, start:end].zero_()
+                else:
+                    out[:, start:end].zero_()
                 continue
             qb = q[:, :, start:end]
             kb = k[:, :, k0:k1]
             vb = v[:, :, k0:k1]
-            q_pos = torch.arange(qs, qe, device=q.device)
-            k_pos = torch.arange(k0, k1, device=q.device)
-            keep = k_pos[None, :] <= q_pos[:, None]
-            keep = keep & (k_pos[None, :] >= (q_pos[:, None] - self.window))
-            keep = keep[None, None]
-            if key_mask is not None:
-                keep = keep & key_mask[:, :, :, k0:k1]
-            out[:, :, start:end] = self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False)
+            # 满块的因果+滑窗相对位置掩码完全相同（相对偏移固定），按 (ql,kspan,offset)
+            # 复用同一份 bool 掩码，省掉长上下文 prefill 每块重建 arange/比较的开销。
+            keep_key = None
+            if key_mask is None:
+                keep_key = (end - start, k1 - k0, qs - k0)
+                keep = keep_cache.get(keep_key)
+            else:
+                keep = None
+            if keep is None:
+                q_pos = torch.arange(qs, qe, device=q.device)
+                k_pos = torch.arange(k0, k1, device=q.device)
+                keep = k_pos[None, :] <= q_pos[:, None]
+                keep = keep & (k_pos[None, :] >= (q_pos[:, None] - self.window))
+                keep = keep[None, None]
+                if key_mask is not None:
+                    keep = keep & key_mask[:, :, :, k0:k1]
+                elif keep_key is not None:
+                    keep_cache[keep_key] = keep
+            block_out = self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False)
+            if out_bt is None:
+                out[:, :, start:end] = block_out
+            else:
+                out[:, start:end] = block_out.transpose(1, 2)
+            del block_out
         return out
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
@@ -647,17 +703,39 @@ class MLAttention(nn.Module):
         v = v.transpose(1, 2)
         # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
         del kv_a, kv_c, k_rope, k_nope, kv
+        inference = not torch.is_grad_enabled()
+        # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在此即可
+        # 用最后一次 x 算 gate 与缓存 idx_k，随后释放 [B,T,H] 输入，避免它和后面的
+        # q/k 旋转、注意力输出及 o_proj 同时常驻；其余路径保持原有惰性计算顺序。
+        simple_window = (
+            inference and self.use_sdpa and self.window > 0 and mask is None
+            and reuse_sparse is None and (self.indexer is None or self.indexer_fast_ok)
+        )
+        early_gate = None
+        early_idx_k = None
+        if simple_window:
+            if self.gate is not None:
+                early_gate = torch.sigmoid(self.gate(x))
+            if self.indexer is not None and past is not None:
+                early_idx_k = self.indexer.k_proj(x)
+            del x
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
 
-        q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
-        k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
         if self.use_rope:
-            q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
-            k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
-        # 删除旧 q/k 的切片视图，否则 rope 新建 q/k 后旧张量会一直被视图引用到函数结束
-        del q_rot, q_pass, k_rot, k_pass
+            if torch.is_grad_enabled():
+                q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
+                k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
+                q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
+                k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
+                # 删除旧 q/k 的切片视图，否则 rope 新建 q/k 后旧张量会一直被视图引用到函数结束
+                del q_rot, q_pass, k_rot, k_pass
+            else:
+                # 推理不保留计算图：直接把 rotary 写回 q/k，省掉新 q、新 k 两份整段分配。
+                # q/k 之后只供本次注意力使用，原地改写不改变对外可见状态或缓存历史。
+                apply_rotary_inplace(q[..., : self.rope_dim], cos, sin)
+                apply_rotary_inplace(k[..., : self.rope_dim], cos, sin)
         # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
         # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算。
@@ -698,7 +776,7 @@ class MLAttention(nn.Module):
         keep = None
         if window_only:
             if self.indexer is not None and past is not None:
-                idx_k_new = self.indexer.k_proj(x)
+                idx_k_new = early_idx_k if early_idx_k is not None else self.indexer.k_proj(x)
                 if has_cache:
                     _cache_append(past, "idx_k", idx_k_new, dim=1)
                 else:
@@ -743,8 +821,23 @@ class MLAttention(nn.Module):
             past["v"] = v_all
 
         if window_only:
-            out = self._attend_windowed(q, k_all, v_all, position_offset, key_mask=key_mask)
-        elif self.use_sdpa:
+            # 直接按 [B,T,H,V] 预分配并写入：返回后 reshape 给 o_proj 是零拷贝视图，
+            # 省掉旧的 [B,H,T,V] -> [B,T,H*V] 整份转置拷贝。
+            out_bt = q.new_empty(b, t, self.n_heads, self.v_head_dim)
+            out = self._attend_windowed(q, k_all, v_all, position_offset,
+                                        key_mask=key_mask, out_bt=out_bt)
+            # 注意力输出已算完：q / k / v 局部引用（v 还可能间接持有整份 kv_b_proj
+            # 输出缓冲）不再需要，o_proj 与门控前立即释放，避免与输出/投影结果重叠。
+            del q, k, v, k_all, v_all
+            if self.gate is not None:
+                g = early_gate if early_gate is not None else torch.sigmoid(self.gate(x))
+                if not torch.is_grad_enabled() and out.dtype == g.dtype:
+                    out.mul_(g.unsqueeze(-1))
+                else:
+                    out = out * g.unsqueeze(-1)
+            return self.o_proj(out.reshape(b, t, self.n_heads * self.v_head_dim))
+
+        if self.use_sdpa:
             if (self.sink is not None and past is not None and "_k_aug" in past
                     and past["_k_aug"].shape[2] == k_len + 1):
                 out = self._attend_sdpa(
@@ -754,6 +847,8 @@ class MLAttention(nn.Module):
                 out = self._attend_sdpa(q, k_all, v_all, keep, sink_augmented=False)
         else:
             out = self._attend_manual(q, k_all, v_all, keep)
+        # 同上：注意力完成后立刻断开 q/k/v 引用（缓存字典自身仍持有历史 k/v）。
+        del q, k, v, k_all, v_all
 
         if self.gate is not None:
             out = out * torch.sigmoid(self.gate(x)).transpose(1, 2).unsqueeze(-1)
@@ -773,6 +868,7 @@ def chunked_gated_delta_rule(
     alpha: torch.Tensor,
     state: Optional[torch.Tensor] = None,
     chunk_size: int = 64,
+    out_layout: str = "bhtd",
 ):
     """Gated DeltaNet 的分块并行实现（数学等价，把 T 次逐 token 循环降为 T/chunk 次）。
 
@@ -787,10 +883,14 @@ def chunked_gated_delta_rule(
     if state is None:
         state = q.new_zeros(b, h, dk, dv)
     if t == 0:
+        if out_layout == "bthd":
+            return q.new_zeros(b, 0, h, dv), state
         return q.new_zeros(b, h, 0, dv), state
+    use_bt = out_layout == "bthd"
     csize = max(1, int(chunk_size))
-    # 预分配整段输出与复用块内三角掩码：不保留各块输出再做 cat，峰值少一份 [B,H,T,Dv]
-    out_all = q.new_empty(b, h, t, dv)
+    # 预分配整段输出与复用块内三角掩码：不保留各块输出再做 cat，峰值少一份 [B,H,T,Dv]。
+    # out_layout="bthd" 时直接按投影输入布局写回，返回后 reshape 给 o_proj 为零拷贝视图。
+    out_all = q.new_empty(b, t, h, dv) if use_bt else q.new_empty(b, h, t, dv)
     eye_cache = {}
     mask_cache = {}
     for start in range(0, t, csize):
@@ -835,7 +935,10 @@ def chunked_gated_delta_rule(
             torch.zeros_like(kk),
         )
         out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
-        out_all[:, :, start:end] = out
+        if use_bt:
+            out_all[:, start:end] = out.transpose(1, 2)
+        else:
+            out_all[:, :, start:end] = out
         last_g = g[:, :, -1]
         kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
         state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + kw.transpose(-1, -2) @ upd
@@ -893,14 +996,20 @@ def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict
         else:
             y = F.conv1d(xs, conv.weight, conv.bias, groups=conv.groups)
         past["conv_tail"] = xs[:, :, -tail_len:] if tail_len > 0 else xs[:, :, :0]
-        return F.silu(y).transpose(1, 2)
-    y = F.conv1d(
-        x_ct, conv.weight, conv.bias, stride=conv.stride, padding=conv.padding,
-        dilation=conv.dilation, groups=conv.groups,
-    )[:, :, :t]
-    if past is not None:
-        past["conv_tail"] = x_ct[:, :, -tail_len:] if tail_len > 0 else x_ct[:, :, :0]
-    return F.silu(y).transpose(1, 2)
+    else:
+        y = F.conv1d(
+            x_ct, conv.weight, conv.bias, stride=conv.stride, padding=conv.padding,
+            dilation=conv.dilation, groups=conv.groups,
+        )[:, :, :t]
+        if past is not None:
+            past["conv_tail"] = x_ct[:, :, -tail_len:] if tail_len > 0 else x_ct[:, :, :0]
+    # 推理时 Silu 原地写回卷积输出，避免同形状 [B,T,d] 的整份新张量（默认 Mamba 层
+    # d_inner=16384、170,929 上下文 fp16 约 5.21 GiB）；训练保留 out-of-place。
+    if torch.is_grad_enabled():
+        y = F.silu(y)
+    else:
+        F.silu(y, inplace=True)
+    return y.transpose(1, 2)
 
 
 class GatedDeltaNet(nn.Module):
@@ -924,25 +1033,46 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
+        inference = not torch.is_grad_enabled()
         xc = _depthwise_causal_conv(self.conv, x, past)
-        q = F.normalize(self.q_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
-        k = F.normalize(self.k_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
+        del x
+        # 推理归一化/激活原地写回投影结果，不额外分配同形状 q/k 与 sigmoid 输出。
+        q = self.q_proj(xc).view(b, t, self.h, self.dk)
+        k = self.k_proj(xc).view(b, t, self.h, self.dk)
+        if inference:
+            F.normalize(q, dim=-1, out=q)
+            F.normalize(k, dim=-1, out=k)
+        else:
+            q = F.normalize(q, dim=-1)
+            k = F.normalize(k, dim=-1)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         v = self.v_proj(xc).view(b, t, self.h, self.dv).transpose(1, 2)
-        beta = torch.sigmoid(self.beta_proj(xc)).transpose(1, 2)      # [B,H,T]
-        alpha = torch.sigmoid(self.alpha_proj(xc)).transpose(1, 2)
+        beta_t = self.beta_proj(xc)
+        alpha_t = self.alpha_proj(xc)
+        if inference:
+            beta_t.sigmoid_()
+            alpha_t.sigmoid_()
+            beta, alpha = beta_t.transpose(1, 2), alpha_t.transpose(1, 2)
+        else:
+            beta = torch.sigmoid(beta_t).transpose(1, 2)      # [B,H,T]
+            alpha = torch.sigmoid(alpha_t).transpose(1, 2)
+        del xc  # 投影都已算完，及时释放 [B,T,H] 中间激活
 
         # CUDA + FLA：完整 prefill 走 chunk_gated_delta_rule 核；缓存增量/CPU 走分块实现
         if past is None:
             fla_out = try_fla_gated_delta(q, k, v, beta, alpha)
             if fla_out is not None:
+                del q, k, v, beta, alpha
                 out = fla_out.transpose(1, 2).reshape(b, t, self.h * self.dv)
                 return self.o_proj(out)
 
         state = past["state"] if (past is not None and "state" in past) else None
+        bt_layout = False
         if t == 1:
             # 单 token 增量：直接一步递推，避免为长度 1 构造三角矩阵
             if state is None:
-                state = x.new_zeros(b, self.h, self.dk, self.dv)
+                state = q.new_zeros(b, self.h, self.dk, self.dv)
             kt, vt = k[:, :, 0], v[:, :, 0]
             a = alpha[:, :, 0].unsqueeze(-1).unsqueeze(-1)
             be = beta[:, :, 0].unsqueeze(-1).unsqueeze(-1)
@@ -951,10 +1081,20 @@ class GatedDeltaNet(nn.Module):
             state = a * state + be * kt.unsqueeze(-1) * resid.unsqueeze(-2)
             out = torch.matmul(q[:, :, 0].unsqueeze(-2), state).squeeze(-2).unsqueeze(2)
         else:
-            out, state = chunked_gated_delta_rule(q, k, v, beta, alpha, state=state)
+            if inference:
+                bt_layout = True
+                out, state = chunked_gated_delta_rule(
+                    q, k, v, beta, alpha, state=state, out_layout="bthd"
+                )
+            else:
+                out, state = chunked_gated_delta_rule(q, k, v, beta, alpha, state=state)
+        del q, k, v, beta, alpha
         if past is not None:
             past["state"] = state
-        out = out.transpose(1, 2).reshape(b, t, self.h * self.dv)
+        if bt_layout:
+            out = out.reshape(b, t, self.h * self.dv)
+        else:
+            out = out.transpose(1, 2).reshape(b, t, self.h * self.dv)
         return self.o_proj(out)
 
 
@@ -986,18 +1126,38 @@ class GatedDeltaProduct(nn.Module):
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
+        inference = not torch.is_grad_enabled()
         xc = _depthwise_causal_conv(self.conv, x, past)
-        q = F.normalize(self.q_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
-        k = F.normalize(self.k_proj(xc).view(b, t, self.steps, self.h, self.dk), dim=-1)
+        del x
+        q = self.q_proj(xc).view(b, t, self.h, self.dk)
+        k = self.k_proj(xc).view(b, t, self.steps, self.h, self.dk)
+        if inference:
+            F.normalize(q, dim=-1, out=q)
+            F.normalize(k, dim=-1, out=k)
+        else:
+            q = F.normalize(q, dim=-1)
+            k = F.normalize(k, dim=-1)
+        q = q.transpose(1, 2)
         k = k.permute(2, 0, 3, 1, 4)                   # [S,B,H,T,dk]
         v = self.v_proj(xc).view(b, t, self.steps, self.h, self.dv).permute(2, 0, 3, 1, 4)
-        beta = torch.sigmoid(self.beta_proj(xc).view(b, t, self.steps, self.h)).permute(2, 0, 3, 1)
-        alpha = torch.sigmoid(self.alpha_proj(xc).view(b, t, self.steps, self.h)).permute(2, 0, 3, 1)
-        state = past["state"] if (past is not None and "state" in past) else x.new_zeros(
+        beta_t = self.beta_proj(xc).view(b, t, self.steps, self.h)
+        alpha_t = self.alpha_proj(xc).view(b, t, self.steps, self.h)
+        if inference:
+            beta_t.sigmoid_()
+            alpha_t.sigmoid_()
+            beta, alpha = beta_t.permute(2, 0, 3, 1), alpha_t.permute(2, 0, 3, 1)
+        else:
+            beta = torch.sigmoid(beta_t).permute(2, 0, 3, 1)
+            alpha = torch.sigmoid(alpha_t).permute(2, 0, 3, 1)
+        del xc  # 投影结束后释放输入激活
+        state = past["state"] if (past is not None and "state" in past) else q.new_zeros(
             b, self.h, self.dk, self.dv
         )
-        # 预分配 [B,H,T,Dv]，避免逐 token 收集后再 stack 产生整份输出拷贝
-        out_heads = q.new_empty(b, self.h, t, self.dv)
+        # 预分配输出；推理直接按 [B,T,H,Dv] 写入，返回后 reshape 给 o_proj 零拷贝。
+        if inference:
+            out_heads = q.new_empty(b, t, self.h, self.dv)
+        else:
+            out_heads = q.new_empty(b, self.h, t, self.dv)
         for i in range(t):
             for s in range(self.steps):
                 kt, vt = k[s, :, :, i], v[s, :, :, i]
@@ -1006,10 +1166,18 @@ class GatedDeltaProduct(nn.Module):
                 kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
                 resid = vt - kS
                 state = a * state + be * kt.unsqueeze(-1) * resid.unsqueeze(-2)
-            out_heads[:, :, i] = torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2)
+            token_out = torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2)
+            if inference:
+                out_heads[:, i] = token_out
+            else:
+                out_heads[:, :, i] = token_out
+        del q, k, v, beta, alpha
         if past is not None:
             past["state"] = state
-        out = out_heads.transpose(1, 2).reshape(b, t, self.h * self.dv)
+        if inference:
+            out = out_heads.reshape(b, t, self.h * self.dv)
+        else:
+            out = out_heads.transpose(1, 2).reshape(b, t, self.h * self.dv)
         return self.o_proj(out)
 
 
@@ -1046,11 +1214,23 @@ class Mamba2Block(nn.Module):
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
+        inference = not torch.is_grad_enabled()
         proj = self.in_proj(x)
-        xs, z, Bc, Cc, dt = torch.split(
-            proj, [self.d_inner, self.d_inner, self.h, self.h, self.h], dim=-1
-        )
-        xc = _depthwise_causal_conv(self.conv, xs, past).view(b, t, self.h, self.p)
+        del x
+        if inference:
+            # 先做卷积，再把后续要用的 z/Cc/dt 拷出并释放整份 in_proj 输出（含未使用的 Bc）；
+            # 否则 split 出来的视图会把 ~10.5 GiB 的 proj 缓冲一直拖到函数结束。
+            xs = proj[..., : self.d_inner]
+            xc = _depthwise_causal_conv(self.conv, xs, past).view(b, t, self.h, self.p)
+            z = proj[..., self.d_inner: 2 * self.d_inner].clone()
+            Cc = proj[..., 2 * self.d_inner + self.h: 2 * self.d_inner + 2 * self.h].clone()
+            dt = proj[..., 2 * self.d_inner + 2 * self.h:].clone()
+            del proj, xs
+        else:
+            xs, z, Bc, Cc, dt = torch.split(
+                proj, [self.d_inner, self.d_inner, self.h, self.h, self.h], dim=-1
+            )
+            xc = _depthwise_causal_conv(self.conv, xs, past).view(b, t, self.h, self.p)
         dt = F.softplus(dt + self.dt_bias)
         A = -torch.exp(self.A_log)
 
@@ -1066,21 +1246,32 @@ class Mamba2Block(nn.Module):
             y = y4.reshape(b, t, self.d_inner)
             del y4
         else:
-            y4, state = chunked_mamba2_scan(xc, dt, A, Cc, self.D)
-            if not torch.isfinite(y4).all():
+            if inference:
+                y4, state, finite = chunked_mamba2_scan(
+                    xc, dt, A, Cc, self.D, return_finite=True
+                )
+            else:
+                y4, state = chunked_mamba2_scan(xc, dt, A, Cc, self.D)
+                finite = bool(torch.isfinite(y4).all())
+            if not finite:
                 state0 = xc.new_zeros(b, self.h, self.p)
                 y4, state = self._scan_loop(xc, dt, A, Cc, state0)
             y = y4.reshape(b, t, self.d_inner)
             del y4
+        if inference:
+            del xc  # scan 已结束，释放 [B,T,H,P] 输入激活
         if past is not None:
             past["state"] = state
         y = self.norm(y)
         # 推理时原地乘门控，避免再分配一份同形状 [B,T,d_inner] 结果；训练保留 out-of-place
         gate = F.silu(z)
+        if inference:
+            del z
         if torch.is_grad_enabled():
             y = y * gate
         else:
             y.mul_(gate)
+            del gate
         return self.out_proj(y)
 
 
@@ -1100,19 +1291,33 @@ class Expert(nn.Module):
         self.gate_floor = float(gate_floor)
 
     def forward(self, x):
-        if self.non_gated_relu2:
-            # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
-            return self.w2(F.relu(self.w1(x)).pow(2))
-        # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
-        # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
-        gate = F.silu(self.w1(x))
-        if self.gate_floor:
-            gate = gate + self.gate_floor
-        w3x = self.w3(x)
-        # 推理时把乘法写回 gate，峰值为 2 份中间量而不是 3 份；训练保持 autograd 安全路径
         if torch.is_grad_enabled():
+            if self.non_gated_relu2:
+                # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
+                return self.w2(F.relu(self.w1(x)).pow(2))
+            # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
+            # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
+            gate = F.silu(self.w1(x))
+            if self.gate_floor:
+                gate = gate + self.gate_floor
+            w3x = self.w3(x)
             return self.w2(gate * w3x)
+        # 推理：激活/平方/乘门控全部原地写回同一份专家中间张量，并在 w2 前释放 w3x，
+        # 避免 [B,T,inter] 级中间量成倍堆积；训练保持原始 out-of-place autograd 路径。
+        if self.non_gated_relu2:
+            h = self.w1(x)
+            del x
+            F.relu(h, inplace=True)
+            h.pow_(2)
+            return self.w2(h)
+        gate = self.w1(x)
+        F.silu(gate, inplace=True)
+        if self.gate_floor:
+            gate.add_(self.gate_floor)
+        w3x = self.w3(x)
+        del x
         gate.mul_(w3x)
+        del w3x
         return self.w2(gate)
 
 
@@ -1154,14 +1359,22 @@ class MoE(nn.Module):
             w.div_(w.sum(-1, keepdim=True))
         n_tok = b * t
         z = self.down(x).reshape(n_tok, self.down.out_features)
-        out = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
+        routed = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
         del z
-        out = self.up(out).reshape(b, t, d)
+        if not torch.is_grad_enabled():
+            # 推理：先算 shared expert（此时 routed 仍是较小的 latent [B,T,latent]，
+            # 而不是已 up 到 hidden 的结果），随后释放 x 和 routed 再做 up，显著降低
+            # shared 中间量与 hidden 结果重叠的峰值；最后原地相加。
+            shared = self.shared(x)
+            del x
+            out = self.up(routed).reshape(b, t, d)
+            del routed
+            if out.dtype == shared.dtype:
+                out.add_(shared)
+                return out
+            return out + shared
+        out = self.up(routed).reshape(b, t, d)
         shared = self.shared(x)
-        # 推理时把 shared 结果原地加进输出，省一份 [B,T,d] 峰值结果；训练保留 out-of-place
-        if not torch.is_grad_enabled() and out.dtype == shared.dtype:
-            out.add_(shared)
-            return out
         return out + shared
 
     def _dispatch_grouped(self, z, flat_idx, flat_w, n_tok):
@@ -1191,6 +1404,7 @@ class MoE(nn.Module):
             else:
                 y = y * sw
             out.index_add_(0, tok, y)
+            del y
             start += c
         return out
 
@@ -1486,8 +1700,17 @@ class GatedResidualStreams(nn.Module):
 
     def write(self, streams: torch.Tensor, layer_idx: int, y: torch.Tensor) -> torch.Tensor:
         if not self.enabled:
+            # 单流推理时原地累加，省掉每层一份 [B,T,H] 的新流张量；训练保持 out-of-place。
+            if not torch.is_grad_enabled() and streams.dtype == y.dtype:
+                streams.add_(y)
+                return streams
             return streams + y
         target = layer_idx % self.num_streams
+        # 多流推理：read() 已产生独立的 x_in，层内不会再改 streams，可原地写入目标流，
+        # 省掉每层 clone 整份 [S,B,T,H] 的开销；训练保持 clone 以保护 autograd。
+        if not torch.is_grad_enabled() and streams.dtype == y.dtype:
+            streams[target].add_(y)
+            return streams
         streams = streams.clone()
         streams[target] = streams[target] + y
         return streams
@@ -1579,6 +1802,10 @@ class FusionModel(nn.Module):
         if audio_values is not None:
             x = self._inject(x, input_ids, self.audio(audio_values), self.cfg.audio_token_id)
 
+        # 推理原地累加残差流会写回初始张量；若调用方直接传入 inputs_embeds 且未被
+        # 多模态注入替换成新张量，先复制一份，保证调用方输入不被副作用修改。
+        if not torch.is_grad_enabled() and x is inputs_embeds:
+            x = x.clone()
         b, t, _ = x.shape
         seen = cache.seen if cache is not None else 0
         if position_ids is None:
@@ -1630,6 +1857,10 @@ class FusionModel(nn.Module):
                 mask = getattr(layer.attn, "_last_reuse_mask", None)
                 if mask is not None:
                     loop_reuse_cache[layer_idx] = mask
+            # 层输出 y 在写回残差流后立即释放：否则它会一直存活到下一层 forward
+            # 返回（Python for 变量重绑定时机），额外常驻一份 [B,T,H] 激活（默认
+            # 170,929 上下文 fp16 约 2.61 GiB）；多流时的 x_in 也一并释放。
+            del y, x_in
         x = self.streams.merge(streams)
 
         if cache is not None:

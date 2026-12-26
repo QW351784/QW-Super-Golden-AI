@@ -17,9 +17,12 @@ from modeling_fusion import (
     FusionConfig,
     FusionModel,
     Mamba2Block,
+    MLAttention,
     MoE,
     KVCache,
+    RotaryEmbedding,
     chunked_gated_delta_rule,
+    chunked_mamba2_scan,
 )
 from ported.adapters.speculative import (
     draft_with_mtp,
@@ -363,6 +366,74 @@ class TestFastPaths(unittest.TestCase):
         self.assertEqual(acc[0], greedy[0, ids.shape[1]:].tolist())
         self.assertEqual(len(acc[0]), acc_len[0] + 1)
         self.assertTrue(torch.equal(spec, greedy6))
+
+    def test_r10_windowed_bt_layout_and_keep_mask_equivalence(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.sliding_window = 16
+        cfg.attention_sink = True
+        attn = MLAttention(cfg, 0, None, use_indexer=False, window=16, use_rope=True).eval()
+        q = torch.randn(2, 4, 40, cfg.head_dim)
+        k = torch.randn(2, 4, 40, cfg.head_dim)
+        v = torch.randn(2, 4, 40, cfg.v_head_dim)
+        with torch.no_grad():
+            ref = attn._attend_windowed(q, k, v, 0)
+            bt = torch.empty(2, 40, 4, cfg.v_head_dim)
+            out = attn._attend_windowed(q, k, v, 0, out_bt=bt)
+        self.assertIs(out, bt)
+        self.assertLess((bt.transpose(1, 2) - ref).abs().max().item(), 1e-6)
+
+    def test_r10_chunked_output_layouts_and_finite_flag(self):
+        torch.manual_seed(0)
+        b, h, t, dk = 2, 3, 37, 8
+        q = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        k = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        v = torch.randn(b, h, t, dk)
+        beta = torch.rand(b, h, t) * 0.2 + 0.01
+        alpha = torch.rand(b, h, t) * 0.2 + 0.8
+        y_ref, s_ref = chunked_gated_delta_rule(q, k, v, beta, alpha)
+        y_bt, s_bt = chunked_gated_delta_rule(q, k, v, beta, alpha, out_layout="bthd")
+        self.assertEqual(tuple(y_bt.shape), (b, t, h, dk))
+        self.assertTrue(torch.equal(y_bt.transpose(1, 2), y_ref))
+        self.assertTrue(torch.equal(s_bt, s_ref))
+
+        xc = torch.randn(2, 19, 4, 8)
+        dt = torch.rand(2, 19, 4) * 0.1 + 0.01
+        A = -torch.rand(4)
+        Cc = torch.randn(2, 19, 4)
+        D = torch.ones(4)
+        y2, st2 = chunked_mamba2_scan(xc, dt, A, Cc, D)
+        y3, st3, finite = chunked_mamba2_scan(xc, dt, A, Cc, D, return_finite=True)
+        self.assertTrue(finite)
+        self.assertTrue(torch.equal(y2, y3))
+        self.assertTrue(torch.equal(st2, st3))
+        xc_bad = xc.clone()
+        xc_bad[0, 0, 0, 0] = float("nan")
+        _, _, finite_bad = chunked_mamba2_scan(xc_bad, dt, A, Cc, D, return_finite=True)
+        self.assertFalse(finite_bad)
+
+    def test_r10_inputs_embeds_not_mutated_and_fp16_mla_rotary(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        model = FusionModel(cfg).eval()
+        emb = torch.randn(2, 12, cfg.hidden_size)
+        emb_ref = emb.clone()
+        with torch.no_grad():
+            out = model(inputs_embeds=emb)["logits"]
+            ref = model(inputs_embeds=emb_ref)["logits"]
+        self.assertTrue(torch.equal(emb, emb_ref))
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertTrue(torch.equal(out, ref))
+
+        attn = MLAttention(cfg, 0, None, use_indexer=False, window=8, use_rope=True).eval().half()
+        x = torch.randn(1, 5, cfg.hidden_size, dtype=torch.float16)
+        rot = RotaryEmbedding(cfg.qk_rope_head_dim, cfg.max_position_embeddings,
+                              cfg.rope_theta, cfg.yarn_factor)
+        cos, sin = rot(torch.arange(5).unsqueeze(0))
+        with torch.no_grad():
+            y = attn(x, cos, sin, past={})
+        self.assertEqual(y.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(y).all())
 
     def test_fp8_validation_metrics(self):
         cfg = tiny_cfg()
