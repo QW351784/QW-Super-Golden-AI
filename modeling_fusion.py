@@ -346,7 +346,8 @@ def chunked_mamba2_scan(
     a = torch.exp(dt * A.view(1, 1, h))                  # [B,T,H]
     b_term = dt.unsqueeze(-1) * xc                       # [B,T,H,P]
     state = xc.new_zeros(b, h, p)
-    ys = []
+    # 预分配输出并逐块写入，避免 list 累积后再 cat 产生整份输出的二次拷贝与峰值翻倍
+    y = xc.new_empty(b, t, h, p)
     for start in range(0, t, chunk_size):
         end = min(start + chunk_size, t)
         a_c = a[:, start:end]
@@ -355,9 +356,10 @@ def chunked_mamba2_scan(
         s = torch.cumsum(b_c / P.unsqueeze(-1), dim=1)   # [B,C,H,P]
         st = P.unsqueeze(-1) * (state.unsqueeze(1) + s)  # [B,C,H,P]
         state = st[:, -1]
-        y_c = Cc[:, start:end].unsqueeze(-1) * st + D.view(1, 1, h, 1) * xc[:, start:end]
-        ys.append(y_c)
-    y = torch.cat(ys, dim=1) if ys else xc.new_zeros(b, 0, h, p)
+        y[:, start:end] = (
+            Cc[:, start:end].unsqueeze(-1) * st
+            + D.view(1, 1, h, 1) * xc[:, start:end]
+        )
     return y, state
 
 
@@ -608,7 +610,8 @@ class MLAttention(nn.Module):
         b, h, t, _ = q.shape
         k_len = k.shape[2]
         block = max(1, min(t, int(self.window)))
-        outs = []
+        # 预分配输出并逐块写入，省掉各块输出 list + cat 的整份注意力输出二次拷贝
+        out = q.new_empty(b, h, t, v.shape[-1])
         for start in range(0, t, block):
             end = min(start + block, t)
             qs = position_offset + start
@@ -616,7 +619,7 @@ class MLAttention(nn.Module):
             k0 = max(0, qs - self.window)
             k1 = min(k_len, qe)
             if k1 <= k0:
-                outs.append(q.new_zeros(b, h, end - start, v.shape[-1]))
+                out[:, :, start:end].zero_()
                 continue
             qb = q[:, :, start:end]
             kb = k[:, :, k0:k1]
@@ -628,8 +631,8 @@ class MLAttention(nn.Module):
             keep = keep[None, None]
             if key_mask is not None:
                 keep = keep & key_mask[:, :, :, k0:k1]
-            outs.append(self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False))
-        return torch.cat(outs, dim=2) if outs else q.new_zeros(b, h, 0, v.shape[-1])
+            out[:, :, start:end] = self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False)
+        return out
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
                 reuse_sparse: Optional[torch.Tensor] = None, **kwargs):
@@ -782,8 +785,10 @@ def chunked_gated_delta_rule(
     if t == 0:
         return q.new_zeros(b, h, 0, dv), state
     csize = max(1, int(chunk_size))
-    outs = []
+    # 预分配整段输出与复用块内三角掩码：不保留各块输出再做 cat，峰值少一份 [B,H,T,Dv]
+    out_all = q.new_empty(b, h, t, dv)
     eye_cache = {}
+    mask_cache = {}
     for start in range(0, t, csize):
         end = min(start + csize, t)
         length = end - start
@@ -796,8 +801,13 @@ def chunked_gated_delta_rule(
         g = torch.cumsum(ac.clamp_min(1e-6).log(), dim=-1)
         g_prev = torch.cat([torch.zeros_like(g[:, :, :1]), g[:, :, :-1]], dim=-1)
         kk = kc @ kc.transpose(-1, -2)                         # k_i·k_j
-        strict = torch.tril(q.new_ones(length, length, dtype=torch.bool), diagonal=-1)
-        tril_out = strict | torch.eye(length, dtype=torch.bool, device=q.device)
+        masks = mask_cache.get(length)
+        if masks is None:
+            strict = torch.tril(q.new_ones(length, length, dtype=torch.bool), diagonal=-1)
+            tril_out = strict | torch.eye(length, dtype=torch.bool, device=q.device)
+            masks = (strict, tril_out)
+            mask_cache[length] = masks
+        strict, tril_out = masks
         # (I + L) U = beta * (V - exp(g_{i-1}) * K S_prev)
         diff_l = (g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
         lmat = torch.where(
@@ -821,11 +831,11 @@ def chunked_gated_delta_rule(
             torch.zeros_like(kk),
         )
         out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
-        outs.append(out)
+        out_all[:, :, start:end] = out
         last_g = g[:, :, -1]
         kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
         state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + kw.transpose(-1, -2) @ upd
-    return torch.cat(outs, dim=2), state
+    return out_all, state
 
 
 def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256,
@@ -982,7 +992,8 @@ class GatedDeltaProduct(nn.Module):
         state = past["state"] if (past is not None and "state" in past) else x.new_zeros(
             b, self.h, self.dk, self.dv
         )
-        outs = []
+        # 预分配 [B,H,T,Dv]，避免逐 token 收集后再 stack 产生整份输出拷贝
+        out_heads = q.new_empty(b, self.h, t, self.dv)
         for i in range(t):
             for s in range(self.steps):
                 kt, vt = k[s, :, :, i], v[s, :, :, i]
@@ -991,10 +1002,10 @@ class GatedDeltaProduct(nn.Module):
                 kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
                 resid = vt - kS
                 state = a * state + be * kt.unsqueeze(-1) * resid.unsqueeze(-2)
-            outs.append(torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2))
+            out_heads[:, :, i] = torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2)
         if past is not None:
             past["state"] = state
-        out = torch.stack(outs, dim=2).transpose(1, 2).reshape(b, t, self.h * self.dv)
+        out = out_heads.transpose(1, 2).reshape(b, t, self.h * self.dv)
         return self.o_proj(out)
 
 
@@ -1020,13 +1031,14 @@ class Mamba2Block(nn.Module):
     def _scan_loop(self, xc, dt, A, Cc, state):
         """逐 token 参考实现：CPU 上作为 chunked scan 的数值回退，也用于单测对照。"""
         b, t, h, p = xc.shape
-        ys = []
+        # 预分配输出，避免逐 token list + stack 的二次拷贝（数值回退路径同样适用）
+        ys = xc.new_empty(b, t, self.d_inner)
         for i in range(t):
             d = dt[:, i].unsqueeze(-1)
             state = torch.exp(d * A.view(1, -1, 1)) * state + d * xc[:, i]
             y_t = Cc[:, i].unsqueeze(-1) * state + self.D.view(1, -1, 1) * xc[:, i]
-            ys.append(y_t.reshape(b, self.d_inner))
-        return torch.stack(ys, dim=1), state
+            ys[:, i] = y_t.reshape(b, self.d_inner)
+        return ys, state
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
@@ -1079,8 +1091,12 @@ class Expert(nn.Module):
         if self.non_gated_relu2:
             # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
             return self.w2(F.relu(self.w1(x)).pow(2))
-        # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度
-        return self.w2((F.silu(self.w1(x)) + self.gate_floor) * self.w3(x))
+        # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
+        # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
+        gate = F.silu(self.w1(x))
+        if self.gate_floor:
+            gate = gate + self.gate_floor
+        return self.w2(gate * self.w3(x))
 
 
 class MoE(nn.Module):

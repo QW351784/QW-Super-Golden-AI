@@ -78,6 +78,17 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R8 已落地（回退 R7 有界缓存后的替代优化；同能力、零接口变化）
+
+> R7（滑窗层有界 KV 缓存）因会改变 `past["k"]` 形状/历史语义已按用户要求回退（revert），KV cache 恢复完整历史语义。R8 改为完全不改缓存形状、配置与锁定口径的 prefill 激活/拷贝优化。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R8-1 | Mamba-2 分块 scan 预分配输出 | `chunked_mamba2_scan` 直接写入预分配的 `[B,T,H,P]` 输出，去掉逐块 list 累积后再 `cat` 的整份输出二次拷贝；缺失项用 `new_empty` 整块写入 | 微基准 B=2/T=512/H=8/P=64：3.462ms → 1.453ms（**约 2.38×**），输出与块末 state 误差 **0**；默认 24 个 Mamba-2 层、170,929 上下文按 fp16 计，单层调用少一份约 **5.21 GiB** 的峰值输出拷贝 |
+| R8-2 | Gated DeltaNet 分块预分配 + 三角掩码复用 | `chunked_gated_delta_rule` 预分配 `[B,H,T,Dv]` 输出并复用块内 `strict/tril_out` 掩码；`GatedDeltaProduct` 输出改为预分配写入；`Mamba2Block._scan_loop` 回退路径也预分配 | Delta 微基准：2.361ms → 2.052ms（约 **1.15×**），误差 **0**；默认 48 个 DeltaNet 层单层峰值少约 **1.30 GiB** fp16 输出拷贝；GDP 同理去掉 `torch.stack` 整份拷贝 |
+| R8-3 | 滑窗分块注意力预分配输出 | `MLAttention._attend_windowed` 先分配 `[B,H,T,V]` 输出，再逐 query 块写入，去掉 list + `cat` 的输出二次拷贝与临时块输出累积 | 微基准 T=2048 / window=128：旧 list+cat 10.62ms → 5.75ms（约 **1.85×**），最大误差 **0**；默认 24 个 MLA 层、170,929 上下文按 fp16 计，单层峰值少约 **2.61 GiB** 输出拷贝；2D padding mask 路径同样受益 |
+| R8-4 | Expert 默认 GateFloor=0 跳过多余加法 | `Expert.forward` 在 `gate_floor==0` 时直接 `silu(w1(x)) * w3(x)`，不再生成一次 `+0.0` 中间张量遍历 | 默认配置 gate_floor=0，所有 routed/shared expert 每次前向都省一次中间张量加法；有 gate_floor 时保持原式；57 项单测、`test_forward.py`、参数统计与基准全部通过 |
+
 ## 4. 2026-12-26 R6 已落地（同能力工程优化；不改任何锁定参数）
 
 | # | 项 | 落点 | 结果 |
