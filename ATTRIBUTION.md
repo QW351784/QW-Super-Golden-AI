@@ -9,7 +9,7 @@
 | Latent MoE / KDA 门控 + 仓库级代码编辑/PR 质量 | Kimi-K3 / Kimi-K3.1 Pro | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/`、`ported/vendor/Kimi-K3` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Loop Transformer（中段 28 层执行两遍，存储层数不变）+ 每 4 层共享 DSA top-k + DFlash2/MTP | GLM-5.4 | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_start_layer/loop_passes`、`index_reuse_enabled`）、`ported/adapters/speculative.py` |
-| Gated DeltaNet / 256k 词表 | Qwen4-35B | Apache-2.0 | `modeling_fusion.py`、`ported/recipes/` |
+| Gated DeltaNet / 256k 词表 / QSA 块级稀疏索引 / 4 残差流门控 / PLE 每层 n-gram 嵌入 / GateFloor | Qwen4-35B-A3B | Apache-2.0 | `modeling_fusion.py`（`qsa_block_size/qsa_block_topk`、`GatedResidualStreams`、`PerLayerEmbedding`、`gate_floor`、`audit_embedding_rows`）、`ported/recipes/` |
 | ViT / 音频编码器 / 模态 token 路由 / DFlash 块投机解码 | MiMo-V2.6 | MIT | `modeling_fusion.py`、`ported/adapters/data.py`、`ported/adapters/speculative.py` |
 | DFly2.1 零 KV 草稿器（复用目标稀疏 KV + indexer top-k，最多约 2K keys）+ 1:3 Sparse/SWA 交替 + LatentMoE + Engram n-gram | Hy4.1 flash（腾讯混元） | Tencent Hy License（权重）；DFly2 代码 Apache-2.0 | `ported/adapters/speculative.py`（`DFly2DraftLayer`/`DFly2Drafter`）、`modeling_fusion.py`（`swa` 层/`swa_window`/`layer_windows`）、`ported/recipes/hy4_1_flash_merge.json` |
 | 可写长期记忆：chat L0-L7 / working fact+experience / coding diff-chain | Hy-Memory 2.0（腾讯混元） | Apache-2.0 | `ported/adapters/memory.py`（`HyMemoryLite`） |
@@ -57,3 +57,20 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 - 可写长期/代码记忆：Hy-Memory 2.0（Apache-2.0，四记忆系统宏平均 55.49），QW 已加轻量适配器 `HyMemoryLite`；Engram 保留做模型内只读记忆。
 - Hy4.1 flash：1:3 sparse/SWA、SWA 窗口、512 专家 top-16、Engram 4 层、DFly2.1 零 KV 草稿，机制合入见 `ported/recipes/hy4_1_flash_merge.json`。
 - 国外四巨头：OpenAI gpt-oss（Apache-2.0，非第一梯队）、Google Gemma 4（已有）、Anthropic 无开放权重、Meta Muse Spark Open / Muse Glimmer 1.5（Glimmer 结构参考）；详见 [`ported/RESCREEN_CAPABILITIES_2026-12-25.md`](ported/RESCREEN_CAPABILITIES_2026-12-25.md)。
+
+## 2026-12-26 追加：更多开源模型机制来源
+
+直接来源与许可如下（只吸收机制/适配层，不下载权重，不改 `ported/vendor/` 既有 9 家参考副本）：
+
+| 机制 | 来源 | 上游许可 | 本仓库落点 |
+|---|---|---|---|
+| QSA 块级稀疏索引、4 残差流 + 门控残差、PLE 每层 n-gram 嵌入、GateFloor + 嵌入行范数体检 | Qwen4-35B-A3B（2026-12-04） | Apache-2.0 | `modeling_fusion.py`（`DSIndexer._qsa_block_select`、`GatedResidualStreams`、`PerLayerEmbedding`、`Expert.gate_floor`、`audit_embedding_rows`） |
+| 原生递归语言模型：持久 kernel、递归子 Agent、自动压缩上下文 | INTELLECT-4（2026-12-18，Prime Intellect） | MIT | `ported/adapters/recursive_agent.py` |
+| 异步多智能体共享消息板 / 多 Peer 研究协作 | Hydra 1 Flash（2026-12-16，Perplexity） | MIT | `ported/adapters/multi_agent.py` |
+| 52 层 23 Mamba + 23 MoE + 6 attention、128 专家 top-6 配比 | Nemotron-Labs Cascade-3-30B-A3B（2026-12-18，NVIDIA） | OpenMDW-1.1 | `ported/recipes/more_open_models_2026-12-26.json`（配方记录） |
+| 循环 pass 门控消息 m=σ(g·h_prev)·h_prev | Inkling 2 Mini Base（2026-11-20，Thinking Machines） | Apache-2.0 | `modeling_fusion.py`（`loop_message_gate` / `loop_gates`） |
+| 80% Gated DeltaNet + 20% 全注意力、NoPE | OLmicro（2026-12-01，Ai2） | Ai2 全文开放 | `modeling_fusion.py`（`olmico_attn_types`、`use_rope=False`） |
+| 5 局部 SWA : 1 全局层配比 helper | Gemma 4 31B | Gemma Terms of Use | `modeling_fusion.py`（`gemma4_attn_pattern` / `gemma4_layer_windows`） |
+| OpenEuroLLM Prelude 9B / Mistral 5 Nano·Flash / Bienenelfe-Mini / Nanbeige4.3-3B | 见各自上游模型卡 | 见各自上游 | 仅记录于复筛文档，不并入代码 |
+
+逐项对比、许可与来源见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md)。

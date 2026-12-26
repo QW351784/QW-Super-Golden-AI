@@ -34,6 +34,21 @@ def default_attn_types(n: int) -> List[str]:
     return out
 
 
+def gemma4_attn_pattern(n: int, local_layers: int = 5, global_every: int = 6) -> List[str]:
+    """Gemma 4 式 5 局部 SWA : 1 全局层；配合 gemma4_layer_windows 使用。"""
+    return ["mla" if (i + 1) % global_every == 0 else "swa" for i in range(n)]
+
+
+def gemma4_layer_windows(n: int, swa_window: int = 1024, global_every: int = 6) -> List[int]:
+    """5 层窗口 attention + 1 层全局（0 表示不加窗口）的逐层窗口表。"""
+    return [0 if (i + 1) % global_every == 0 else int(swa_window) for i in range(n)]
+
+
+def olmicro_attn_types(n: int, local_every: int = 5) -> List[str]:
+    """Ai2 Olmicro 式 80% Gated DeltaNet + 20% 全注意力（4:1，无位置编码时配 use_rope=False）。"""
+    return ["mla" if (i + 1) % local_every == 0 else "delta" for i in range(n)]
+
+
 @dataclass
 class VisionConfig:
     hidden_size: int = 1280
@@ -82,6 +97,23 @@ class FusionConfig:
     swa_window: int = 512
     # 可选逐层覆盖窗口（长度须等于 num_hidden_layers）；None 表示按类型用 sliding_window/swa_window
     layer_windows: Optional[List[int]] = None
+    # Qwen4-35B-A3B：QSA 块级稀疏索引（每 qsa_block_size 个 token 一组，选 top-qsa_block_topk 块）
+    # 512 块 × 4 token = 最多 2048 个可见位置；0 表示关闭，保持逐 token DSA
+    qsa_block_size: int = 4
+    qsa_block_topk: int = 0
+    # Qwen4-35B-A3B：4 条残差流 + 门控残差连接（1 表示关闭，保持标准残差）
+    num_residual_streams: int = 1
+    # Qwen4-35B-A3B：PLE 每层 n-gram 嵌入（0 关闭；ple_layers 指定层号）
+    ple_vocab_size: int = 0
+    ple_dim: int = 128
+    ple_heads: int = 8
+    ple_layers: List[int] = field(default_factory=list)
+    # Inkling 2 Mini / GLM-5.4：循环 pass 之间加门控消息（默认关闭，不改变标准 Loop 参数量）
+    loop_message_gate: bool = False
+    # GateFloor / GroupClip 配套：SiLU(z)+δ，避免门控混合模型嵌入近零时梯度爆炸
+    gate_floor: float = 0.0
+    # NoPE（Kimi Gated MLA / Olmicro）：关闭 RoPE 旋转，保留内容注意力
+    use_rope: bool = True
     index_topk: int = 256
     index_n_heads: int = 8
     index_head_dim: int = 128
@@ -144,6 +176,17 @@ class FusionConfig:
             raise ValueError("index_shared_every must be >= 1")
         if self.layer_windows is not None and len(self.layer_windows) != self.num_hidden_layers:
             raise ValueError("layer_windows length must equal num_hidden_layers")
+        if self.num_residual_streams < 1:
+            raise ValueError("num_residual_streams must be >= 1")
+        if self.qsa_block_topk > 0 and self.qsa_block_size < 2:
+            raise ValueError("qsa_block_size must be >= 2 when qsa_block_topk > 0")
+        if self.ple_vocab_size > 0:
+            if self.ple_heads < 2 or self.ple_heads % 2 != 0:
+                raise ValueError("ple_heads must be an even number >= 2")
+            if any(i < 0 or i >= self.num_hidden_layers for i in self.ple_layers):
+                raise ValueError("ple_layers must be valid layer indices")
+        if self.gate_floor < 0:
+            raise ValueError("gate_floor must be >= 0")
 
     def window_for_layer(self, layer_idx: int) -> int:
         if self.layer_windows is not None:
@@ -313,6 +356,25 @@ class DSIndexer(nn.Module):
         self.q_proj = nn.Linear(cfg.hidden_size, self.n_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(cfg.hidden_size, self.head_dim, bias=False)
         self.topk = cfg.index_topk
+        # Qwen4 QSA：先按 4-token 块合并 key 选 top-512 块，再让块内 token 参与注意力
+        self.qsa_block_size = int(cfg.qsa_block_size)
+        self.qsa_block_topk = int(cfg.qsa_block_topk)
+
+    def _qsa_block_select(self, scores: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+        """QSA 块级稀疏选择：scores [B,H,T,S]，keep [B,1/ H,T,S]。"""
+        b, h, t, total = scores.shape
+        bs = self.qsa_block_size
+        pad = (bs - total % bs) % bs
+        work = F.pad(scores, (0, pad), value=float("-inf")) if pad else scores
+        nb = work.shape[-1] // bs
+        # 块级打分：对块内所有 token 取最大值；全被 mask 的块保持 -inf
+        block_scores = work.view(b, h, t, nb, bs).amax(dim=-1)
+        kk = min(self.qsa_block_topk, nb)
+        bidx = block_scores.topk(kk, dim=-1).indices
+        block_keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, bidx, True)
+        block_keep = block_keep & torch.isfinite(block_scores)
+        selected = block_keep.unsqueeze(-1).expand(b, h, t, nb, bs).reshape(b, h, t, nb * bs)[..., :total]
+        return selected & keep.bool()
 
     def forward(self, x, mask=None, return_k=False):
         b, t, _ = x.shape
@@ -323,6 +385,11 @@ class DSIndexer(nn.Module):
         if mask is not None:
             m = mask if mask.dim() == 4 else mask[:, None, None, :]
             scores = scores.masked_fill(~m.bool(), float("-inf"))
+        if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
+            keep = self._qsa_block_select(scores, m if m is not None else torch.ones_like(scores, dtype=torch.bool))
+            if return_k:
+                return keep, k
+            return keep
         kk = min(self.topk, t)
         idx = scores.topk(kk, dim=-1).indices            # [B,H,T,k]
         keep = torch.zeros_like(scores, dtype=torch.bool)
@@ -340,6 +407,8 @@ class DSIndexer(nn.Module):
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         scores = torch.einsum("bhtd,bsd->bhts", q, idx_k_all) / math.sqrt(self.head_dim)
         scores = scores.masked_fill(~keep, float("-inf"))
+        if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
+            return self._qsa_block_select(scores, keep)
         kk = min(self.topk, total)
         idx = scores.topk(kk, dim=-1).indices
         keep_i = torch.zeros_like(scores, dtype=torch.bool)
@@ -419,8 +488,10 @@ class MLAttention(nn.Module):
 
         q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
         k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
-        q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
-        k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
+        if self.cfg.use_rope:
+            q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
+            k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
+        # use_rope=False 时走 NoPE（Kimi Gated MLA / Ai2 Olmicro），q/k 保持原值
 
         # KV cache：只拼接历史，不改动任何投影/旋转计算
         if past is not None and "k" in past:
@@ -620,14 +691,16 @@ class Mamba2Block(nn.Module):
 # ---------------------------------------------------------------------------
 
 class Expert(nn.Module):
-    def __init__(self, dim: int, inter: int):
+    def __init__(self, dim: int, inter: int, gate_floor: float = 0.0):
         super().__init__()
         self.w1 = nn.Linear(dim, inter, bias=False)
         self.w2 = nn.Linear(inter, dim, bias=False)
         self.w3 = nn.Linear(dim, inter, bias=False)
+        self.gate_floor = float(gate_floor)
 
     def forward(self, x):
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度
+        return self.w2((F.silu(self.w1(x)) + self.gate_floor) * self.w3(x))
 
 
 class MoE(nn.Module):
@@ -639,10 +712,12 @@ class MoE(nn.Module):
         self.register_buffer("router_bias", torch.zeros(self.n))
         self.down = nn.Linear(cfg.hidden_size, cfg.moe_latent_size, bias=False)
         self.experts = nn.ModuleList(
-            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size) for _ in range(self.n)]
+            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, cfg.gate_floor)
+             for _ in range(self.n)]
         )
         self.up = nn.Linear(cfg.moe_latent_size, cfg.hidden_size, bias=False)
-        self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1))
+        self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1),
+                             cfg.gate_floor)
 
     def forward(self, x, **kwargs):
         b, t, d = x.shape
@@ -714,6 +789,56 @@ class Engram(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# 4.5) Qwen4 PLE：每层 n-gram 嵌入（每 token 只查表，不把大表放算力路径）
+# ---------------------------------------------------------------------------
+
+class PerLayerEmbedding(nn.Module):
+    """Qwen4-35B-A3B 式 PLE：bigram/trigram 多 head 查表 + 门控 + 短卷积。
+
+    为控制参考实现体积，表大小可由 cfg.ple_vocab_size 调小；真实 Qwen4 约 20.5B 参数、
+    每 token 读 16 行（8 行 bigram + 8 行 trigram），本实现按 ple_heads 均分。
+    """
+
+    def __init__(self, cfg: FusionConfig):
+        super().__init__()
+        self.vocab = int(cfg.ple_vocab_size)
+        self.heads = int(cfg.ple_heads)
+        self.dim = int(cfg.ple_dim)
+        self.half = self.heads // 2
+        self.table = nn.Embedding(self.vocab, self.dim)
+        self.proj = nn.Linear(self.heads * self.dim, cfg.hidden_size, bias=False)
+        self.gate = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
+        self.short_conv = nn.Conv1d(
+            cfg.hidden_size, cfg.hidden_size, 3, padding=2, groups=cfg.hidden_size
+        )
+
+    def _hash(self, ids: torch.Tensor, order: int) -> torch.Tensor:
+        h = ids
+        for i in range(1, order):
+            prev = torch.zeros_like(ids)
+            if ids.shape[1] > i:
+                prev[:, i:] = ids[:, : ids.shape[1] - i]
+            h = (h * 1_000_003 + prev) % self.vocab
+        return h
+
+    def forward(self, input_ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        b, t = input_ids.shape
+        h2 = self._hash(input_ids, 2)
+        h3 = self._hash(input_ids, 3)
+        heads = []
+        for j in range(self.heads):
+            base = h2 if j < self.half else h3
+            heads.append((base + j * 1009) % self.vocab)
+        idx = torch.stack(heads, dim=-1)                 # [B,T,H]
+        e = self.table(idx).reshape(b, t, -1)
+        y = self.proj(e)
+        y = y * torch.sigmoid(self.gate(x))
+        y = F.conv1d(y.transpose(1, 2), self.short_conv.weight, self.short_conv.bias,
+                     padding=2, groups=self.short_conv.groups)[:, :, :t].transpose(1, 2)
+        return y
+
+
+# ---------------------------------------------------------------------------
 # 5) Transformer block
 # ---------------------------------------------------------------------------
 
@@ -736,13 +861,17 @@ class FusionBlock(nn.Module):
             self.attn = Mamba2Block(cfg)
         else:
             raise ValueError(self.attn_type)
-        self.moe = MoE(cfg) if cfg.moe_layers[layer_idx] else Expert(cfg.hidden_size, cfg.intermediate_size)
+        self.moe = (MoE(cfg) if cfg.moe_layers[layer_idx]
+                    else Expert(cfg.hidden_size, cfg.intermediate_size, cfg.gate_floor))
         self.engram = Engram(cfg) if layer_idx in cfg.engram_layer_ids else None
+        self.ple = PerLayerEmbedding(cfg) if layer_idx in cfg.ple_layers and cfg.ple_vocab_size > 0 else None
 
     def forward(self, x, cos=None, sin=None, mask=None, input_ids=None, past=None,
                 past_ids=None, position_offset: int = 0, reuse_sparse=None, **kwargs):
         if self.engram is not None and input_ids is not None:
             x = x + self.engram(input_ids, past_ids=past_ids)
+        if self.ple is not None and input_ids is not None:
+            x = x + self.ple(input_ids, x)
         if self.attn_type in ("mla", "swa"):
             x = x + self.attn(self.norm1(x), cos=cos, sin=sin, mask=mask,
                               past=past, position_offset=position_offset,
@@ -867,6 +996,53 @@ class AudioEncoder(nn.Module):
 # 8) 主模型
 # ---------------------------------------------------------------------------
 
+class GatedResidualStreams(nn.Module):
+    """Qwen4-35B-A3B 式多条残差流 + 门控残差。
+
+    S=1 时完全旁路，不新增任何参数，保持与标准残差逐位等价。
+    S>1 时每层从所有流门控聚合读出，再把该层输出写回轮转的目标流。
+    """
+
+    def __init__(self, cfg: FusionConfig):
+        super().__init__()
+        self.num_streams = int(cfg.num_residual_streams)
+        self.enabled = self.num_streams > 1
+        if self.enabled:
+            self.gates = nn.ModuleList([
+                nn.Linear(cfg.hidden_size, self.num_streams, bias=False)
+                for _ in range(cfg.num_hidden_layers)
+            ])
+
+    def init(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return x
+        streams = x.new_zeros((self.num_streams, *x.shape))
+        streams[0] = x
+        return streams
+
+    def read(self, streams: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        if not self.enabled:
+            return streams
+        ref = streams[0]
+        w = torch.sigmoid(self.gates[layer_idx](ref))               # [B,T,S]
+        # 0 号流始终直通，其余流按门控叠加，初始时只读 0 号流即标准残差
+        w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+        return torch.einsum("sbtd,bts->btd", streams, w)
+
+    def write(self, streams: torch.Tensor, layer_idx: int, y: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return streams + y
+        target = layer_idx % self.num_streams
+        streams = streams.clone()
+        streams[target] = streams[target] + y
+        return streams
+
+    def merge(self, streams: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return streams
+        return streams.sum(dim=0)
+
+
 class FusionModel(nn.Module):
     def __init__(self, cfg: FusionConfig):
         super().__init__()
@@ -880,6 +1056,12 @@ class FusionModel(nn.Module):
         self.layers = nn.ModuleList([
             FusionBlock(cfg, i, shared) for i in range(cfg.num_hidden_layers)
         ])
+        self.streams = GatedResidualStreams(cfg)
+        # Inkling 2 Mini：中间层循环执行时把上一遍的输出作为门控消息送回本层
+        self.loop_gates = nn.ModuleList([
+            nn.Linear(cfg.hidden_size, 1, bias=False)
+            for _ in range(cfg.num_hidden_layers)
+        ]) if cfg.loop_message_gate else None
         self.norm = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
@@ -946,6 +1128,8 @@ class FusionModel(nn.Module):
         cos, sin = self.rotary(pos)
         past_ids = cache.last_ids if (cache is not None and seen > 0) else None
         schedule = self.cfg.execution_schedule()
+        streams = self.streams.init(x)
+        loop_prev = {}
         mla_seen = 0
         last_reuse = None
         for exec_idx, layer_idx in enumerate(schedule):
@@ -958,11 +1142,20 @@ class FusionModel(nn.Module):
                 if not is_shared_anchor and last_reuse is not None:
                     reuse_sparse = last_reuse
                 mla_seen += 1
-            x = layer(x, cos=cos, sin=sin, mask=attention_mask, input_ids=input_ids,
+            x_in = self.streams.read(streams, layer_idx)
+            if self.loop_gates is not None and layer_idx in loop_prev:
+                # 门控消息 m = sigmoid(g·h_prev) * h_prev，只在同一层重复执行时消费
+                prev = loop_prev[layer_idx]
+                x_in = x_in + torch.sigmoid(self.loop_gates[layer_idx](prev)) * prev
+            y = layer(x_in, cos=cos, sin=sin, mask=attention_mask, input_ids=input_ids,
                       past=layer_past, past_ids=past_ids, position_offset=seen,
                       reuse_sparse=reuse_sparse)
+            if self.loop_gates is not None:
+                loop_prev[layer_idx] = y
+            streams = self.streams.write(streams, layer_idx, y)
             if is_shared_anchor:
                 last_reuse = getattr(layer.attn, "_last_reuse_mask", None)
+        x = self.streams.merge(streams)
 
         if cache is not None:
             cache.seen = seen + t
@@ -1031,3 +1224,24 @@ class FusionModel(nn.Module):
 
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
+
+
+@torch.no_grad()
+def audit_embedding_rows(model: nn.Module, threshold: float = 1e-3) -> dict:
+    """GateFloor 体检：统计各行范数近零的嵌入行比例（Qwen4 发现近零行会放大梯度）。
+
+    返回 {"total_rows", "near_zero_rows", "near_zero_ratio", "min_row_norm"}。
+    """
+    emb = getattr(model, "embed_tokens", None)
+    if emb is None or not hasattr(emb, "weight"):
+        return {"total_rows": 0, "near_zero_rows": 0, "near_zero_ratio": 0.0, "min_row_norm": 0.0}
+    w = emb.weight.detach().float()
+    norms = w.norm(dim=-1)
+    nz = int((norms < threshold).sum().item())
+    total = int(norms.numel())
+    return {
+        "total_rows": total,
+        "near_zero_rows": nz,
+        "near_zero_ratio": nz / max(total, 1),
+        "min_row_norm": float(norms.min().item()) if total else 0.0,
+    }

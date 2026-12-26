@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "items": [
     {
       "name": "linear_attention_hybrid",
@@ -309,6 +309,107 @@
       ],
       "qw_status": "config_supported",
       "note": "39 层局部 SWA（2,048 窗口）+ 13 层全局，52 层；QW 用 layer_windows 可配任意局部/全局比例"
+    },
+    {
+      "name": "qsa_block_sparse_indexer",
+      "layer": "architecture",
+      "source": [
+        "Qwen4-35B-A3B"
+      ],
+      "qw_status": "implemented",
+      "note": "DSIndexer._qsa_block_select：4-token 块选 top-k 块并展开为 token keep；qsa_block_topk 默认 0 关闭"
+    },
+    {
+      "name": "gated_residual_streams",
+      "layer": "architecture",
+      "source": [
+        "Qwen4-35B-A3B"
+      ],
+      "qw_status": "implemented",
+      "note": "GatedResidualStreams：4 条残差流 + sigmoid 门控叠加；num_residual_streams=1 时不增参数逐位旁路"
+    },
+    {
+      "name": "per_layer_embedding_ple",
+      "layer": "architecture",
+      "source": [
+        "Qwen4-35B-A3B"
+      ],
+      "qw_status": "implemented",
+      "note": "PerLayerEmbedding：bigram/trigram 哈希多 head 查表 + 门控 + 因果短卷积；ple_vocab_size=0 关闭"
+    },
+    {
+      "name": "gate_floor",
+      "layer": "architecture",
+      "source": [
+        "Qwen4-35B-A3B"
+      ],
+      "qw_status": "implemented",
+      "note": "Expert 使用 (SiLU(w1 x)+δ)*w3 x；audit_embedding_rows 做嵌入近零行体检"
+    },
+    {
+      "name": "nope",
+      "layer": "architecture",
+      "source": [
+        "Kimi Gated MLA",
+        "Ai2 OLmicro"
+      ],
+      "qw_status": "implemented",
+      "note": "MLAttention use_rope=False 时关闭 RoPE，保留内容注意力；默认 True"
+    },
+    {
+      "name": "gemma4_local_global_helper",
+      "layer": "architecture",
+      "source": [
+        "Gemma 4 31B"
+      ],
+      "qw_status": "helper_added",
+      "note": "gemma4_attn_pattern / gemma4_layer_windows 生成 5 局部 SWA : 1 全局层配比"
+    },
+    {
+      "name": "olmico_4to1_deltanet",
+      "layer": "architecture",
+      "source": [
+        "Ai2 OLmicro"
+      ],
+      "qw_status": "helper_added",
+      "note": "olmico_attn_types 生成 4 层 Gated DeltaNet + 1 层全注意力；配合 use_rope=False"
+    },
+    {
+      "name": "loop_message_gate",
+      "layer": "architecture",
+      "source": [
+        "Inkling 2 Mini Base",
+        "GLM-5.4"
+      ],
+      "qw_status": "implemented",
+      "note": "同层重复执行时门控消息 m=sigmoid(g*h_prev)*h_prev；loop_message_gate 默认 False 不增参数"
+    },
+    {
+      "name": "recursive_language_model_adapter",
+      "layer": "agent",
+      "source": [
+        "INTELLECT-4"
+      ],
+      "qw_status": "reference_implemented",
+      "note": "ported/adapters/recursive_agent.py：分层上下文自动压缩、持久命名空间、递归子 Agent；默认不执行外部代码"
+    },
+    {
+      "name": "shared_message_board_multi_agent",
+      "layer": "agent",
+      "source": [
+        "Hydra 1 Flash"
+      ],
+      "qw_status": "reference_implemented",
+      "note": "ported/adapters/multi_agent.py：SharedMessageBoard + Peer + HydraSwarm 轮次协作与投票聚合"
+    },
+    {
+      "name": "cascade3_layer_mix",
+      "layer": "architecture",
+      "source": [
+        "Nemotron-Labs Cascade-3-30B-A3B"
+      ],
+      "qw_status": "recipe_only",
+      "note": "52 层 = 23 Mamba + 23 MoE + 6 attention、128 专家 top-6；见 recipes/more_open_models_2026-12-26.json"
     }
   ]
 }

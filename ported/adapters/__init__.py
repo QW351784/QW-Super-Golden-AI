@@ -11,6 +11,14 @@ from .losses import (
 )
 from .trainer import TrainConfig, Trainer
 from .memory import HyMemoryLite, MemoryAtom
+from .recursive_agent import (
+    ContextBlock,
+    PersistentKernel,
+    RecursiveAgent,
+    RecursiveContextManager,
+    RecursiveTurn,
+)
+from .multi_agent import BoardMessage, HydraSwarm, Peer, SharedMessageBoard
 from .speculative import (
     BlockDraftHead,
     AcceptanceTracker,
@@ -46,6 +54,15 @@ __all__ = [
     "Trainer",
     "HyMemoryLite",
     "MemoryAtom",
+    "ContextBlock",
+    "PersistentKernel",
+    "RecursiveAgent",
+    "RecursiveContextManager",
+    "RecursiveTurn",
+    "BoardMessage",
+    "HydraSwarm",
+    "Peer",
+    "SharedMessageBoard",
     "BlockDraftHead",
     "AcceptanceTracker",
     "DSparkConfidenceHead",

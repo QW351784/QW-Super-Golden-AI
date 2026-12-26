@@ -1,4 +1,4 @@
-# 加速清单（2026-12-25 更新：已补 DeepSeek-V4.1-Flash-1214、GLM-5.4、Hy4.1 flash/DFly2）
+# 加速清单（2026-12-26 更新：已补 Qwen4 QSA/PLE/四残差流、GateFloor、NoPE、Inkling loop gate、RLM/Hydra 适配器）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
@@ -10,6 +10,15 @@
 | 线性注意力混合 | Kimi K3.1 Pro、Qwen4-35B、Nemotron-3.5 | KDA 69/93 层；Gated DeltaNet；Mamba-2 40/96 层 | 1M 上下文 KV 从 O(T) 降到常数状态；只有少数层存全量 KV | 已实现 DeltaNet + Mamba-2 + MLA 交替 |
 | 滑动窗口注意力 SWA | MiMo-V2.6、Step-5 | 60/70 层窗口 128；MiMo DFlash draft 5 层 SWA window 1024 | 大量层只算局部窗口，长上下文便宜 | 代码已做因果 + 窗口 mask（`MLAttention.window`） |
 | 稀疏索引注意力 | DeepSeek V4.1 DSA、GLM-5.3/5.4 IndexShare | top-k 选 token；GLM-5.4 每 4 个 MLA 层只跑一次完整 indexer，其余层复用其 top-k 掩码 | 每 token 只读 top-k KV；IndexShare 可省约 3/4 indexer 计算 | 已实现 DSIndexer + 4 层共享模块；`index_reuse_enabled` 开关让后 3 层复用 top-k（单测验证 4 层 MLA 只触发 1 次 indexer forward） |
+| QSA 块级稀疏索引 | Qwen4-35B-A3B | 4-token 一组选 top-512 块再展开为 token keep，块内 max 打分 | Qwen4 论文：索引成本 -4×，1M 上下文仍可 512 块回溯 | `DSIndexer._qsa_block_select` 已实现，`qsa_block_size/qsa_block_topk` 可配，默认 0 关闭保持逐 token DSA |
+| 四残差流 + 门控残差 | Qwen4-35B-A3B | 4 条残差流，门控叠加读、轮转写回 | 改善深层残差表达；参数量只多每层一个小线性门 | `GatedResidualStreams` 已实现；`num_residual_streams=1` 时不增参数逐位旁路 |
+| PLE 每层 n-gram 嵌入 | Qwen4-35B-A3B | 每层 bigram/trigram 哈希查表（每 token 读 16 行），大表放 CPU/磁盘 | 把容量从 GPU 计算路径移走，降激活算力成本 | `PerLayerEmbedding` 已实现（多 head 查表 + 门控 + 因果短卷积），`ple_vocab_size=0` 关闭 |
+| GateFloor + 嵌入行范数体检 | Qwen4-35B-A3B / 近零嵌入炸弹研究 | `(SiLU(w1x)+δ)*w3x`，δ=0.01–0.1；训练前查近零嵌入行 | 避免门控混合模型近零嵌入放大梯度 | `Expert.gate_floor` 与 `audit_embedding_rows` 已实现 |
+| NoPE | Kimi Gated MLA、OLmicro | 关闭 RoPE，保留内容注意力；OLmicro 4:1 DeltaNet:全注意力 | 长上下文免位置外推/省旋转 | `MLAttention` 支持 `use_rope=False`；`olmico_attn_types` 4:1 helper |
+| Gemma 4 5:1 层配比 | Gemma 4 31B | 5 层局部 SWA : 1 层全局 | 局部窗口便宜、全局层保留检索 | `gemma4_attn_pattern/gemma4_layer_windows` helper 已加 |
+| 循环 pass 门控消息 | Inkling 2 Mini Base、GLM-5.4 | 同层重复执行时把上一遍输出按 sigmoid 门控送回 | 提升循环深度利用率，不增加存储层 | `loop_message_gate` 已接 FusionModel 调度，默认关闭不增参数 |
+| 递归上下文压缩 + 持久 kernel | INTELLECT-4 | 长上下文压成 summary 块保留父链；持久命名空间；子 Agent 递归 | 长任务不爆上下文、工具状态跨轮保留 | `ported/adapters/recursive_agent.py` 参考实现，默认不执行外部代码 |
+| 多 Peer 共享消息板 | Hydra 1 Flash | 共享板追加消息、按作者/标签检索、轮次投票聚合 | 多智能体共享证据、减少重复研究 | `ported/adapters/multi_agent.py` 参考实现（同步确定性版） |
 | Loop Transformer | GLM-5.4 | 78 层存储、中段 28 层执行两遍，共 106 层计算；不增加参数量 | 同参数量下提升循环深度/长链推理；代价是每 token 多约 1/3 层计算 | 已实现 `loop_start_layer/loop_end_layer/loop_passes` + `execution_schedule()`，含 KV cache 槽位；单测参数数不变、前向可用 |
 | DFly2 / DFly2.1 零 KV 草稿 | Hy4.1 flash、Tencent AngelSpec（Apache-2.0） | 5 层 0.85B 草稿器；每层复用目标模型对应稀疏注意力层的 KV 与 indexer top-k（最多约 2K keys）；不建草稿 KV | 草稿器零额外 KV 内存；每个草稿 token 注意力成本与上下文长度无关；官方口径相对 DSpark Agentic 接收长度 +10.4%、最高单项 4.2×（H20 高并发 64K SWE 吞吐 +81%） | 参考实现 `DFly2DraftLayer` / `DFly2Drafter` 已加到 `ported/adapters/speculative.py`；`extra_kv_cache_bytes()==0`，单测验证 |
 | 1:3 稀疏/SWA 交替 | Hy4.1 flash、Muse Glimmer 1.5（3 局部 SWA : 1 全局） | Hy4.1：12 层 IndexPool 稀疏 + 30 层 SWA（512 窗口）；Glimmer：52 层里 39 层 SWA（2,048 窗口）+ 13 层全局 | 多数层只算局部窗口，少数层做稀疏/全局检索；30B dense 可把 1M 上下文装进 32GB 消费卡 | 已实现 `attn_type="swa"`（无 indexer）+ `swa_window` + `layer_windows` 逐层窗口；可与 `mla` 稀疏层混排；MTP layer0 为 swa/mla 的 RoPE 问题已修 |

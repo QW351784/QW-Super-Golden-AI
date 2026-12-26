@@ -49,15 +49,23 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | **Hy-Memory 2.0**（腾讯混元，Apache-2.0） | **可写长期记忆 / 代码记忆**（四套记忆系统宏平均 55.49 > Opus5 54.62 > 1214 53.64；代码记忆 CodeMemoryBench 64.2 / SWE-ContextBench 28.3） | `ported/adapters/memory.py` 的 `HyMemoryLite`：chat L0-L7、working fact/experience、coding diff-chain；与 Engram 只读记忆互补 |
 | **Muse Glimmer 1.5**（Meta，2026-12-18，Apache-2.0） | 单卡 1M 长上下文 / 本地编码（30B dense，DeepSWE 74.1，3×64k canary 100/100） | 3 层局部 SWA（2,048 窗口）+ 1 层全局重复 52 层的结构参考；`attn_types`/`swa_window`/`layer_windows` 可复现局部-全局配比；DFlash-2 参考；权重不合入 |
 | **Amazon Ergo**（2026-12-01 开放权重） | 最快真实 SWE / 成本档（AI SWE 65.4 vs Kimi 58.6；14.3 分钟/任务，比 Kimi 快 50%） | 速度-成本档对照来源，不替换 Kimi/1214；详见能力复筛 |
-| **Qwen4-35B** | 单卡可跑 + 1M（中文综合已被 1214 接管） | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比 |
+| **Qwen4-35B-A3B**（2026-12-04，Apache-2.0） | 单卡可跑 + 1M（中文综合已被 1214 接管） | Gated DeltaNet 线性注意力（3:1 混合）、256k 词表、中文/多语语料配比；**QSA 块级稀疏索引**（`qsa_block_size/qsa_block_topk`）、**4 条残差流 + 门控残差**（`GatedResidualStreams`）、**PLE 每层 n-gram 嵌入**（`PerLayerEmbedding`）、**GateFloor + 嵌入行范数体检**（`gate_floor` / `audit_embedding_rows`） |
 | **MiMo-V2.6** | 全模态第一（视觉/音频/视频，1214 无音频无视频） | ViT + 音频编码器 + 独立模态 token 路由 |
 | **Hy4.1 flash**（2026-12-24 开放权重） | 办公/电脑操作与低成本 Agent（厂商 OSWorld 2.1 74.9%；暂无独立综合榜分） | **DFly2.1 零 KV 草稿器**（5 层 0.85B，复用目标 KV + indexer top-k，`DFly2Drafter`）、1:3 Sparse/SWA、LatentMoE、Engram n-gram |
 | **Step-5** | 同智能最省输出 token（端到端效率/每任务成本已被 1214 接管） | head-wise attention gate、滑窗 128、fp32 残差、稀疏 indexer 预算控制 |
 | **Nemotron-3.5** | Mamba-2 混合层 + 单机吞吐（长上下文 KV 显存已被 1214 接管） | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
 | **Gemma-4-31B** | 单卡通用智能（1214 自部署需约 614GB 显存，抢不走） | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
 | **OLMo-3.1** | 全流程可复现（1214 未公开训练数据与流程） | 全开源数据、每 10B token 存 checkpoint、训练日志与评测全公开 |
+| **INTELLECT-4**（2026-12-18，MIT） | 递归语言模型 / 长任务上下文自管理（284B/13B，1M） | `ported/adapters/recursive_agent.py`：`RecursiveContextManager`（摘要块 + 父链）、`PersistentKernel`（持久命名空间，默认不执行外部代码）、`RecursiveAgent`（code/subagent/answer） |
+| **Hydra 1 Flash**（2026-12-16，MIT） | 异步多智能体共享消息板（321B，288 专家选 8） | `ported/adapters/multi_agent.py`：`SharedMessageBoard`、`Peer`、`HydraSwarm` 轮次协作与投票聚合 |
+| **Nemotron-Labs Cascade-3-30B-A3B**（2026-12-18，OpenMDW-1.1） | 23 Mamba + 23 MoE + 6 attention 的 52 层配比（31.6B/3B，1M） | 仅配方记录：`ported/recipes/more_open_models_2026-12-26.json`；训练类 Cascade RL/MOPD 不并入 |
+| **Inkling 2 Mini Base**（2026-11-20，Apache-2.0） | 中间层多遍循环 + 门控消息（26.4B/3.4B，3 pass 后 5.4B） | `loop_message_gate` 门控消息已接 FusionModel 调度，默认关闭不增参数 |
+| **OLmicro**（2026-12-01，Ai2 全文开放） | 80% Gated DeltaNet + 20% 全注意力 + NoPE | `olmico_attn_types` 4:1 helper + `use_rope=False` NoPE 开关 |
+| **Gemma 4 31B** | 5 局部 SWA : 1 全局层配比 | 追加 `gemma4_attn_pattern` / `gemma4_layer_windows` helper |
 
 结构比例：**96 层 = 48 × Gated DeltaNet + 24 × Mamba-2 + 24 × MLA**；前 2 层 dense MLP，后 94 层 MoE（1044 专家，top-87，1 共享专家，latent 4096）。
+
+2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。
 
 ## 3. 代码行数
 

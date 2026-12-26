@@ -1,0 +1,106 @@
+{
+  "updated": "2026-12-26",
+  "scope": "更多开源模型机制融合配方；不修改 config_ollama_4060.json 的锁定 4060 参数",
+  "models": [
+    {
+      "name": "Qwen4-35B-A3B",
+      "license": "Apache-2.0",
+      "status": "implemented",
+      "config": {
+        "qsa_block_size": 4,
+        "qsa_block_topk": 512,
+        "num_residual_streams": 4,
+        "ple_vocab_size": 0,
+        "ple_dim": 128,
+        "ple_heads": 8,
+        "ple_layers": [1, 8, 16, 24],
+        "gate_floor": 0.05
+      },
+      "note": "QSA/PLE/四残差流/GateFloor 均为可选字段；默认关闭，不改锁定 4060 配置。真实 PLE 表约 20.5B 参数，部署时放 CPU/磁盘，本仓库配置示例用 0 或小词表。"
+    },
+    {
+      "name": "INTELLECT-4",
+      "license": "MIT",
+      "status": "adapter_added",
+      "adapter": "ported/adapters/recursive_agent.py",
+      "note": "RecursiveContextManager + PersistentKernel + RecursiveAgent；默认不执行外部代码。"
+    },
+    {
+      "name": "Hydra 1 Flash",
+      "license": "MIT",
+      "status": "adapter_added",
+      "adapter": "ported/adapters/multi_agent.py",
+      "note": "SharedMessageBoard + Peer + HydraSwarm；共享消息板与轮次投票。"
+    },
+    {
+      "name": "Nemotron-Labs Cascade-3-30B-A3B",
+      "license": "OpenMDW-1.1",
+      "status": "recipe_only",
+      "cascade3_layer_mix": {
+        "num_hidden_layers": 52,
+        "mamba_layers": 23,
+        "moe_layers": 23,
+        "attention_layers": 6,
+        "routed_experts": 128,
+        "experts_per_tok": 6,
+        "shared_experts": 1,
+        "note": "QW 已可用 attn_types/moe_layers 复现同构比例，不覆盖默认 10T 与 4060 配置。"
+      }
+    },
+    {
+      "name": "Inkling 2 Mini Base",
+      "license": "Apache-2.0",
+      "status": "partial",
+      "config": {
+        "loop_message_gate": true,
+        "loop_start_layer": 6,
+        "loop_end_layer": 18,
+        "loop_passes": 3
+      },
+      "note": "门控消息已实现且默认关闭；Block Attention Residuals 仅记录。"
+    },
+    {
+      "name": "OLmicro",
+      "license": "Ai2 全文开放",
+      "status": "implemented",
+      "config": {
+        "use_rope": false,
+        "attn_types_hint": "olmico_attn_types(n, local_every=5)"
+      },
+      "note": "80% Gated DeltaNet + 20% 全注意力，NoPE；NoPE 默认关闭。"
+    },
+    {
+      "name": "Gemma 4 31B",
+      "license": "Gemma Terms of Use",
+      "status": "helper_added",
+      "config": {
+        "attn_types_hint": "gemma4_attn_pattern(n, local_layers=5, global_every=6)",
+        "layer_windows_hint": "gemma4_layer_windows(n, swa_window=1024, global_every=6)"
+      }
+    },
+    {
+      "name": "OpenEuroLLM Prelude 9B",
+      "license": "Apache-2.0",
+      "status": "documented",
+      "note": "全流程开放复现样板，不并入架构。"
+    },
+    {
+      "name": "Mistral 5 Nano / Flash",
+      "license": "修改版 MIT",
+      "status": "documented",
+      "note": "1M 上下文部署档位对照，不并入架构与权重。"
+    },
+    {
+      "name": "Bienenelfe-Mini",
+      "license": "Apache-2.0",
+      "status": "documented",
+      "note": "11.9B/0.65B 稀疏长上下文路线对照。"
+    },
+    {
+      "name": "Nanbeige4.3-3B",
+      "license": "见上游",
+      "status": "covered",
+      "note": "Looped Transformer 已由 Loop 调度覆盖；OPD 仅记录。"
+    }
+  ]
+}

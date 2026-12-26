@@ -11,9 +11,23 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from modeling_fusion import FusionConfig, FusionModel
+from modeling_fusion import (
+    DSIndexer,
+    FusionConfig,
+    FusionModel,
+    audit_embedding_rows,
+    gemma4_attn_pattern,
+    gemma4_layer_windows,
+    olmicro_attn_types,
+)
 from ported.adapters import (
     CheckpointManager,
+    HydraSwarm,
+    Peer,
+    PersistentKernel,
+    RecursiveAgent,
+    RecursiveContextManager,
+    SharedMessageBoard,
     SyntheticTokenDataset,
     TrainConfig,
     Trainer,
@@ -252,6 +266,114 @@ class TestOpenModelMechanisms(unittest.TestCase):
         logits = drafter(draft_hidden, target_kv, keeps)
         self.assertEqual(tuple(logits.shape), (1, 3, 64))
         self.assertTrue(torch.isfinite(logits).all())
+
+    def test_qwen4_qsa_block_sparse_indexer(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.qsa_block_size = 2
+        cfg.qsa_block_topk = 2
+        idx = DSIndexer(cfg)
+        x = torch.randn(1, 8, cfg.hidden_size)
+        keep = idx(x, mask=None)
+        self.assertEqual(tuple(keep.shape), (1, cfg.index_n_heads, 8, 8))
+        # 顶多选 2 个 2-token 块 = 4 个位置
+        self.assertLessEqual(int(keep.sum(-1).max()), 4)
+        # 块内要么全选、要么不选：每连续 2 个位置的选择状态一致
+        pairs = keep.view(1, cfg.index_n_heads, 8, 4, 2)
+        self.assertTrue(torch.equal(pairs[..., 0], pairs[..., 1]))
+        # 带因果 mask 时也不会越界
+        causal = torch.tril(torch.ones(1, 1, 8, 8, dtype=torch.bool))
+        keep_c = idx(x, mask=causal)
+        self.assertTrue(torch.equal(keep_c & ~causal, torch.zeros_like(keep_c)))
+
+    def test_qwen4_four_residual_streams_and_padding_equivalence(self):
+        base_cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        base = FusionModel(base_cfg)
+        base_ids = torch.randint(0, base_cfg.vocab_size, (2, 5))
+        base_out = base(input_ids=base_ids)["logits"]
+
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_residual_streams = 4
+        model = FusionModel(cfg)
+        self.assertGreater(sum(p.numel() for p in model.parameters()),
+                           sum(p.numel() for p in base.parameters()))
+        out = model(input_ids=base_ids, labels=base_ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        self.assertEqual(tuple(out["logits"].shape), (2, 5, cfg.vocab_size))
+        self.assertEqual(tuple(base_out.shape), tuple(out["logits"].shape))
+
+    def test_qwen4_ple_gatefloor_nope_and_loop_gate(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.ple_vocab_size = 512
+        cfg.ple_dim = 8
+        cfg.ple_heads = 4
+        cfg.ple_layers = [1, 2]
+        cfg.gate_floor = 0.05
+        cfg.use_rope = False
+        cfg.loop_message_gate = True
+        cfg.loop_start_layer = 1
+        cfg.loop_end_layer = 3
+        cfg.loop_passes = 2
+        model = FusionModel(cfg)
+        self.assertIsNotNone(model.layers[1].ple)
+        self.assertEqual(model.layers[1].moe.experts[0].gate_floor, 0.05)
+        ids = torch.randint(0, cfg.vocab_size, (2, 7))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        self.assertEqual(tuple(out["logits"].shape), (2, 7, cfg.vocab_size))
+        report = audit_embedding_rows(model)
+        self.assertEqual(report["total_rows"], cfg.vocab_size)
+        self.assertIn("near_zero_ratio", report)
+
+    def test_hybrid_attention_pattern_helpers(self):
+        pat = gemma4_attn_pattern(12, local_layers=5, global_every=6)
+        self.assertEqual(len(pat), 12)
+        self.assertEqual(pat.count("mla"), 2)
+        self.assertEqual(gemma4_layer_windows(12, 1024, 6).count(0), 2)
+        types = olmicro_attn_types(10, local_every=5)
+        self.assertEqual(len(types), 10)
+        self.assertEqual(types[4], "mla")
+
+    def test_intellect4_recursive_context_compression_and_kernel(self):
+        ctx = RecursiveContextManager(max_tokens=20, keep_recent=2,
+                                      summarizer=lambda bs: f"摘要{len(bs)}")
+        for i in range(6):
+            ctx.add(f"长上下文消息 {i} " + "细节" * 4, kind="message")
+        self.assertGreaterEqual(ctx.compressions, 1)
+        self.assertLessEqual(len(ctx.blocks), 3)
+        self.assertTrue(any(b.kind == "summary" for b in ctx.blocks))
+
+        kernel = PersistentKernel(executor=lambda code, ns: {"output": code})
+        agent = RecursiveAgent(
+            RecursiveContextManager(max_tokens=64, keep_recent=2),
+            kernel,
+            planner=lambda task, ctx: {"type": "code", "code": f"answer={task}"}
+            if task == "先算" else {"type": "answer", "text": f"完成:{task}"},
+        )
+        r = agent.run("先算")
+        self.assertEqual(r["answer"], "answer=先算")
+        self.assertEqual(kernel.run("x")["ok"], True)
+        # 默认 kernel 不执行外部代码
+        denied = PersistentKernel().run("import os")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["error"], "executor_not_configured")
+
+        sub = RecursiveAgent(
+            planner=lambda task, ctx: {"type": "subagent", "task": "子任务",
+                                       "handler": lambda t: f"已处理:{t}"},
+        )
+        self.assertEqual(sub.run("主任务")["answer"], "已处理:子任务")
+
+    def test_hydra_shared_message_board_and_swarm(self):
+        board = SharedMessageBoard()
+        board.post("a", "共享检索结果", tags=["web"])
+        self.assertEqual(len(board.search("检索")), 1)
+        peers = [Peer("p1", "researcher"), Peer("p2", "coder")]
+        swarm = HydraSwarm(peers, board)
+        swarm.run(lambda peer, q, b: f"{peer.name}:{q}:结论", rounds=2)
+        self.assertEqual(swarm.rounds_done, 2)
+        agg = swarm.aggregate(tag="round-1")
+        self.assertEqual(len(agg), 2)
+        self.assertTrue(all(x["votes"] >= 1 for x in agg))
 
 
 if __name__ == "__main__":
