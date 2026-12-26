@@ -1,0 +1,78 @@
+name: max-compress
+on:
+  push:
+    branches: [compress-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+          /tmp/paq8px/build/paq8px 2>&1 | head -2
+
+      - name: Build cmix
+        run: |
+          git clone -q --depth 1 https://github.com/byronknoll/cmix.git /tmp/cmix
+          cd /tmp/cmix && make CXX=g++ -j2 >/dev/null 2>&1 || true
+          test -x /tmp/cmix/cmix && echo cmix_built || echo cmix_build_failed
+
+      - name: Stage and tar
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil, subprocess
+          repo=Path('.').resolve()
+          for name,dest,skip_vendor in [('full','QW-Super-Golden-AI',False),('distill','QW-Super-Golden-AI-Distill',True)]:
+              root=Path('/tmp/stage')/name/dest
+              for p in sorted(repo.rglob('*')):
+                  rel=p.relative_to(repo)
+                  if '.git' in rel.parts or '.github' in rel.parts or '__pycache__' in rel.parts or p.suffix=='.pyc':
+                      continue
+                  if skip_vendor and rel.parts[:2]==('ported','vendor'):
+                      continue
+                  if p.is_file():
+                      q=root/rel; q.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(p,q)
+              subprocess.run('tar --sort=name --mtime="UTC 2026-12-26" --owner=0 --group=0 --numeric-owner -cf out/%s.tar .' % name, shell=True, cwd=Path('/tmp/stage')/name, check=True)
+          PY
+          ls -l out
+
+      - name: Run paq8px -10LT single core
+        run: |
+          set -x
+          for n in full distill; do
+            /usr/bin/time -f "paq_${n} rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT out/$n.tar out/$n.tar.paq8px || true
+          done
+          ls -l out
+
+      - name: Run cmix single core
+        run: |
+          if [ -x /tmp/cmix/cmix ]; then
+            for n in full distill; do
+              /usr/bin/time -f "cmix_${n} rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -n out/$n.tar out/$n.tar.cmix || true
+            done
+          fi
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compress-results
+          path: |
+            out/full.tar.paq8px
+            out/distill.tar.paq8px
+            out/full.tar.cmix
+            out/distill.tar.cmix
+          if-no-files-found: warn
