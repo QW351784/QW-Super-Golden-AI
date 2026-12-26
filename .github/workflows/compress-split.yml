@@ -1,5 +1,7 @@
 name: compress-split-full-distill
 on:
+  push:
+    branches: [compress-ci]
   workflow_dispatch:
 
 permissions:
