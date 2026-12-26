@@ -360,7 +360,9 @@ def chunked_mamba2_scan(
         P = torch.cumprod(a_c, dim=1)                    # [B,C,H]
         s = torch.cumsum(b_c / P.unsqueeze(-1), dim=1)   # [B,C,H,P]
         st = P.unsqueeze(-1) * (state.unsqueeze(1) + s)  # [B,C,H,P]
-        state = st[:, -1]
+        # 拷贝出块尾状态，避免返回的 state 作为 st 视图把整块 [B,C,H,P] 缓冲
+        # 拖在 cache / 下一块计算中；只多拷 [B,H,P]（默认每层约 32 KiB）。
+        state = st[:, -1].clone()
         y[:, start:end] = (
             Cc[:, start:end].unsqueeze(-1) * st
             + D.view(1, 1, h, 1) * xc[:, start:end]
@@ -475,11 +477,16 @@ def apply_rotary_inplace(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) 
     cos = cos[:, None, :, :]
     sin = sin[:, None, :, :]
     x1, x2 = x[..., ::2], x[..., 1::2]
-    # 先完整算出两组结果再写回，避免原地覆盖影响另一组；与 apply_rotary 同序运算。
-    a = x1 * cos - x2 * sin
-    b = x1 * sin + x2 * cos
-    x1.copy_(a)
-    x2.copy_(b)
+    # 保持与 apply_rotary 相同的乘/加顺序（逐位等价），但只保留 x1 旧值和一份
+    # x2*sin 临时量（两份半尺寸），比 out-of-place 的 a/b 结果及中间乘法峰值更省；
+    # q/k 的 rotary 切片随后只供本次注意力使用，不改变缓存语义。
+    x1_old = x1.clone()
+    tmp = x2 * sin
+    x1.mul_(cos).sub_(tmp)
+    del tmp
+    x2.mul_(cos)
+    x1_old.mul_(sin)
+    x2.add_(x1_old)
     return x
 
 
@@ -569,6 +576,10 @@ class DSIndexer(nn.Module):
 
 
 class MLAttention(nn.Module):
+    # 长 prefill 且只启用滑窗快路径（无外部 mask/跨层复用，首次空 cache 也可）时
+    # 按时间分块；每块只保留最近 window 个 k/v 作为滚动尾窗，输出写入整段 out 缓冲。
+    _INFER_CHUNK_TOKENS = 4096
+
     def __init__(self, cfg: FusionConfig, layer_idx: int, shared_indexer: Optional[DSIndexer],
                  use_indexer: bool = True, window: Optional[int] = None,
                  use_rope: Optional[bool] = None):
@@ -738,16 +749,132 @@ class MLAttention(nn.Module):
             del block_out
         return out
 
+    def _forward_chunked_window(self, x, cos, sin, split_kv: bool, past=None):
+        """长 prefill 滑窗快路径：按 token 分块投影/注意力，仅滚存 window 个 k/v。
+
+        每个 query 位置的因果滑窗只依赖前 window 个 key，因此分块时把上一块尾部
+        window 个 k/v 拼到当前块前，用局部 position_offset 调同一套 _attend_windowed
+        即可与整段计算逐位置等价；不再保留整段 q/k/v/kv_b_proj/out_bt 中间量。
+        若传入空 cache（首次 prefill），仍把完整历史 k/v/idx_k 写入 past，形状语义不变。
+        """
+        b, t, d = x.shape
+        chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+        window = int(self.window)
+        self._last_reuse_mask = None
+        out = x.new_empty(b, t, self.o_proj.out_features)
+        # 首次 prefill 若调用方传了空 cache（past={}），仍按完整历史语义写出 k/v/idx_k
+        # 缓存；此时分块只省 q/kv_a/kv_b 等临时投影量，不改变缓存对象与原形状。
+        cache_k = cache_v = cache_idx = None
+        if past is not None:
+            cache_k = x.new_empty(b, self.n_heads, t, self.head_dim)
+            cache_v = x.new_empty(b, self.n_heads, t, self.v_head_dim)
+            if self.indexer is not None:
+                cache_idx = x.new_empty(b, t, self.indexer.head_dim)
+        if split_kv:
+            w_kv = self.kv_b_proj.weight.view(
+                self.n_heads, self.nope_dim + self.v_head_dim, -1)
+            wk = w_kv[:, : self.nope_dim].reshape(self.n_heads * self.nope_dim, -1)
+            wv = w_kv[:, self.nope_dim:].reshape(self.n_heads * self.v_head_dim, -1)
+        k_tail = None
+        v_tail = None
+        for start in range(0, t, chunk):
+            end = min(start + chunk, t)
+            L = end - start
+            xc = x[:, start:end]
+            early_gate = (
+                torch.sigmoid(self.gate(xc)) if self.gate is not None else None
+            )
+            q = self.q_b_proj(self.q_a_proj(xc)).view(
+                b, L, self.n_heads, self.head_dim).transpose(1, 2)
+            kv_a = self.kv_a_proj(xc)
+            kv_c = kv_a[..., : self.cfg.kv_lora_rank]
+            k_rope = kv_a[..., self.cfg.kv_lora_rank:]
+            if split_kv:
+                k_nope = F.linear(kv_c, wk).view(b, L, self.n_heads, self.nope_dim)
+                v = F.linear(kv_c, wv).view(b, L, self.n_heads, self.v_head_dim)
+                k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+                k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+                v = v.transpose(1, 2)
+                del kv_a, kv_c, k_rope, k_nope
+            else:
+                kv = self.kv_b_proj(kv_c).view(
+                    b, L, self.n_heads, self.nope_dim + self.v_head_dim)
+                k_nope = kv[..., : self.nope_dim]
+                v = kv[..., self.nope_dim:]
+                k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+                k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+                v = v.transpose(1, 2)
+                del kv_a, kv_c, k_rope, k_nope, kv
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+            if self.use_rope:
+                cos_c = cos[:, start:end] if cos.shape[1] == t else cos
+                sin_c = sin[:, start:end] if sin.shape[1] == t else sin
+                apply_rotary_inplace(q[..., : self.rope_dim], cos_c, sin_c)
+                apply_rotary_inplace(k[..., : self.rope_dim], cos_c, sin_c)
+            if past is not None:
+                cache_k[:, :, start:end].copy_(k)
+                cache_v[:, :, start:end].copy_(v)
+                if cache_idx is not None:
+                    cache_idx[:, start:end].copy_(self.indexer.k_proj(xc))
+            if k_tail is None:
+                k_local, v_local, offset = k, v, 0
+            else:
+                k_local = torch.cat([k_tail, k], dim=2)
+                v_local = torch.cat([v_tail, v], dim=2)
+                offset = k_tail.shape[2]
+            out_bt = q.new_empty(b, L, self.n_heads, self.v_head_dim)
+            self._attend_windowed(
+                q, k_local, v_local, position_offset=offset, out_bt=out_bt
+            )
+            if end < t:
+                tail_len = min(window, k_local.shape[2])
+                k_tail = k_local[:, :, -tail_len:].clone()
+                v_tail = v_local[:, :, -tail_len:].clone()
+            else:
+                k_tail = v_tail = None
+            del q, k, v, k_local, v_local
+            if early_gate is not None:
+                if not torch.is_grad_enabled() and out_bt.dtype == early_gate.dtype:
+                    out_bt.mul_(early_gate.unsqueeze(-1))
+                else:
+                    out_bt = out_bt * early_gate.unsqueeze(-1)
+            y = out_bt.reshape(b, L, self.n_heads * self.v_head_dim)
+            if b == 1:
+                torch.matmul(
+                    y.reshape(L, self.n_heads * self.v_head_dim),
+                    self.o_proj.weight.t(),
+                    out=out[0, start:end],
+                )
+            else:
+                out[:, start:end] = self.o_proj(y)
+            del out_bt, y, early_gate
+        if past is not None:
+            past["k"] = cache_k
+            past["v"] = cache_v
+            if cache_idx is not None:
+                past["idx_k"] = cache_idx
+        return out
+
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
                 reuse_sparse: Optional[torch.Tensor] = None, **kwargs):
         b, t, _ = x.shape
+        inference = not torch.is_grad_enabled()
+        window = int(self.window) if self.window is not None else 0
+        fresh_past = past is None or len(past) == 0
+        if (inference and fresh_past and position_offset == 0
+                and t > self._INFER_CHUNK_TOKENS
+                and window > 0 and window < t and window <= self._INFER_CHUNK_TOKENS
+                and self.use_sdpa and mask is None and reuse_sparse is None
+                and (self.indexer is None or self.indexer_fast_ok)):
+            return self._forward_chunked_window(x, cos, sin, split_kv=t >= 256, past=past)
         q = self.q_b_proj(self.q_a_proj(x)).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         kv_a = self.kv_a_proj(x)
         # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在 q/kv_a
         # 投影后即可用最后一次 x 算 gate 与缓存 idx_k，并立刻释放 [B,T,H] 输入；这样后续
         # kv_b_proj 展开与 k 拼接、注意力、o_proj 都不再与输入激活重叠（默认上下文
         # 170,929 fp16 少常驻约 2.61 GiB）。其余路径保持原有惰性计算顺序。
-        inference = not torch.is_grad_enabled()
         simple_window = (
             inference and self.use_sdpa and self.window > 0 and mask is None
             and reuse_sparse is None and (self.indexer is None or self.indexer_fast_ok)
@@ -980,11 +1107,10 @@ def chunked_gated_delta_rule(
         strict, tril_out = masks
         # (I + L) U = beta * (V - exp(g_{i-1}) * K S_prev)
         diff_l = (g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
-        lmat = torch.where(
-            strict[None, None],
-            bc.unsqueeze(-1) * torch.exp(diff_l) * kk,
-            torch.zeros_like(kk),
-        )
+        # 先原地生成下三角矩阵，再 masked_fill_ 清零上三角，省掉 zeros_like(kk) 整块
+        # 临时量及 torch.where 输出拷贝；被清零位置的值随后丢弃，不影响数值。
+        lmat = bc.unsqueeze(-1) * torch.exp(diff_l) * kk
+        lmat.masked_fill_(~strict[None, None], 0)
         eye = eye_cache.get(length)
         if eye is None:
             eye = torch.eye(length, dtype=q.dtype, device=q.device)
@@ -995,11 +1121,8 @@ def chunked_gated_delta_rule(
         upd = torch.linalg.solve_triangular(eye + lmat, rhs, upper=False, unitriangular=True)
         # o_i = exp(g_i) * q_i^T*S_prev + sum_{j<=i} exp(g_i-g_j)*(q_i·k_j)*U_j
         diff_o = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
-        weights = torch.where(
-            tril_out[None, None],
-            torch.exp(diff_o) * (qc @ kc.transpose(-1, -2)),
-            torch.zeros_like(kk),
-        )
+        weights = torch.exp(diff_o) * (qc @ kc.transpose(-1, -2))
+        weights.masked_fill_(~tril_out[None, None], 0)
         out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
         if use_bt:
             out_all[:, start:end] = out.transpose(1, 2)
@@ -1515,6 +1638,32 @@ class Expert(nn.Module):
         del w3x
         torch.matmul(gate, self.w2.weight.t(), out=out)
 
+    def add_into_residual(self, residual, norm):
+        """推理专用：把 norm(residual) 经本专家后的结果分块原地加回 residual。
+
+        稠密层残差已经是一块独立的 [B,T,H] 张量，逐 token 分块可同时省掉整份
+        norm 激活与整份专家输出两份中间量；每 token 的归一化/投影互相独立，结果
+        与 ``residual + self(norm(residual))`` 等价。
+        """
+        if residual.dim() != 3:
+            raise ValueError("add_into_residual expects [B,T,D]")
+        b, t, d = residual.shape
+        n = b * t
+        flat = residual.reshape(n, d)
+        chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            r_c = flat[start:end]
+            n_c = norm(r_c)
+            tmp = self._forward_inference(n_c)
+            del n_c
+            if r_c.dtype == tmp.dtype:
+                r_c.add_(tmp)
+            else:
+                flat[start:end] = r_c + tmp
+            del tmp
+        return residual
+
     def forward(self, x):
         if torch.is_grad_enabled():
             if self.non_gated_relu2:
@@ -1560,6 +1709,60 @@ class MoE(nn.Module):
         self.up = nn.Linear(cfg.moe_latent_size, cfg.hidden_size, bias=False)
         self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1),
                              cfg.gate_floor, non_gated_relu2=cfg.moe_relu2)
+
+    def add_into_residual(self, residual, norm):
+        """推理专用：把 MoE(norm(residual)) 分块原地累加进 residual。
+
+        两遍 token 分块：第一遍只产生归一化块、路由 top-k 与 latent z，不保存整份
+        [B,T,H] 归一化激活；路由专家算完 routed 后，第二遍重算较轻的逐 token RMSNorm，
+        以块为单位算 shared/up 并直接写回 residual。这样同时省掉整份 norm2、shared、
+        up 和 MoE 输出四份 [B,T,H] 级缓冲；数学上仍是
+        residual + (up(routed) + shared(norm(residual)))，逐 token 等价。
+        """
+        if residual.dim() != 3:
+            raise ValueError("add_into_residual expects [B,T,D]")
+        b, t, d = residual.shape
+        n_tok = b * t
+        flat = residual.reshape(n_tok, d)
+        chunk = max(1, int(Expert._INFER_CHUNK_TOKENS))
+        k = self.k
+        w_buf = flat.new_empty(n_tok, k)
+        idx_buf = torch.empty((n_tok, k), dtype=torch.long, device=flat.device)
+        z = flat.new_empty(n_tok, self.down.out_features)
+        for start in range(0, n_tok, chunk):
+            end = min(start + chunk, n_tok)
+            n_c = norm(flat[start:end])
+            logits = self.router(n_c)
+            logits.sigmoid_()
+            logits.add_(self.router_bias)
+            w_c, idx_c = logits.topk(k, dim=-1)
+            w_c.div_(w_c.sum(-1, keepdim=True))
+            w_buf[start:end].copy_(w_c)
+            idx_buf[start:end].copy_(idx_c)
+            torch.matmul(n_c, self.down.weight.t(), out=z[start:end])
+            del n_c, logits, w_c, idx_c
+        routed = self._dispatch_grouped(z, idx_buf.reshape(-1), w_buf.reshape(-1), n_tok)
+        del z, idx_buf, w_buf
+        for start in range(0, n_tok, chunk):
+            end = min(start + chunk, n_tok)
+            r_c = flat[start:end]
+            n_c = norm(r_c)
+            shared = self.shared._forward_inference(n_c)
+            del n_c
+            up = F.linear(routed[start:end], self.up.weight)
+            if up.dtype == shared.dtype:
+                up.add_(shared)
+                del shared
+            else:
+                up = up + shared
+                del shared
+            if r_c.dtype == up.dtype:
+                r_c.add_(up)
+            else:
+                flat[start:end] = r_c + up
+            del up
+        del routed
+        return residual
 
     def forward(self, x, **kwargs):
         b, t, d = x.shape
@@ -1780,6 +1983,22 @@ class FusionBlock(nn.Module):
                               reuse_sparse=reuse_sparse)
         else:
             x = x + self.attn(self.norm1(x), past=past)
+        if not torch.is_grad_enabled():
+            # 此处的 x 已是第一段残差的新张量（不别名 streams），推理可直接把 MLP 输出
+            # 分块原地累加回 x：稠密 Expert 连 norm2 激活一起分块；MoE 连整份 norm2、
+            # shared/up/MoE 输出一起省掉。权重与激活 dtype 不同则回退原路径。
+            moe = self.moe
+            if (isinstance(moe, Expert) and x.is_contiguous()
+                    and x.dtype == moe.w1.weight.dtype
+                    and x.dtype == moe.w2.weight.dtype):
+                return moe.add_into_residual(x, self.norm2)
+            if (isinstance(moe, MoE) and x.is_contiguous()
+                    and x.dtype == moe.router.weight.dtype
+                    and x.dtype == moe.down.weight.dtype
+                    and x.dtype == moe.shared.w1.weight.dtype
+                    and x.dtype == moe.shared.w2.weight.dtype
+                    and x.dtype == moe.up.weight.dtype):
+                return moe.add_into_residual(x, self.norm2)
         moe_out = self.moe(self.norm2(x))
         # 此处的 x 已是第一段残差的新张量，可原地累加 mlp 输出；省一份 [B,T,H] 峰值结果
         if not torch.is_grad_enabled() and x.dtype == moe_out.dtype:
@@ -2032,6 +2251,7 @@ class FusionModel(nn.Module):
                 raise ValueError("KV cache 增量解码需要 input_ids")
             if pixel_values is not None or audio_values is not None:
                 raise ValueError("KV cache 增量解码暂不支持与多模态输入同用")
+        caller_embeds = inputs_embeds is not None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         x = inputs_embeds
@@ -2040,9 +2260,9 @@ class FusionModel(nn.Module):
         if audio_values is not None:
             x = self._inject(x, input_ids, self.audio(audio_values), self.cfg.audio_token_id)
 
-        # 推理原地累加残差流会写回初始张量；若调用方直接传入 inputs_embeds 且未被
-        # 多模态注入替换成新张量，先复制一份，保证调用方输入不被副作用修改。
-        if not torch.is_grad_enabled() and x is inputs_embeds:
+        # 推理原地累加残差流会写回初始张量；只有调用方直接传入 inputs_embeds 且未被
+        # 多模态注入替换成新张量时才需复制，内部 embed_tokens 产生的张量无需再整体 clone。
+        if not torch.is_grad_enabled() and caller_embeds and x is inputs_embeds:
             x = x.clone()
         b, t, _ = x.shape
         seen = cache.seen if cache is not None else 0

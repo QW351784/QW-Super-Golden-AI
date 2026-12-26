@@ -22,7 +22,10 @@ from modeling_fusion import (
     MLAttention,
     MoE,
     KVCache,
+    RMSNorm,
     RotaryEmbedding,
+    apply_rotary,
+    apply_rotary_inplace,
     chunked_gated_delta_rule,
     chunked_mamba2_scan,
 )
@@ -559,6 +562,118 @@ class TestFastPaths(unittest.TestCase):
         self.assertLess((gq - q.grad).abs().max().item(), 1e-5)
         self.assertLess((gk - k.grad).abs().max().item(), 1e-5)
         self.assertLess((gv - v.grad).abs().max().item(), 1e-5)
+
+    def test_r12_moe_and_dense_residual_inplace_matches_reference(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        norm = RMSNorm(cfg.hidden_size).eval()
+        moe = MoE(cfg).eval()
+        exp = Expert(cfg.hidden_size, cfg.intermediate_size).eval()
+        x = torch.randn(2, 29, cfg.hidden_size)
+        old_chunk = Expert._INFER_CHUNK_TOKENS
+        try:
+            Expert._INFER_CHUNK_TOKENS = 7
+            with torch.no_grad():
+                ref_moe = x + moe(norm(x))
+                got_moe = x.clone()
+                ptr = got_moe.data_ptr()
+                ret_moe = moe.add_into_residual(got_moe, norm)
+                ref_exp = x + exp(norm(x))
+                got_exp = x.clone()
+                ret_exp = exp.add_into_residual(got_exp, norm)
+        finally:
+            Expert._INFER_CHUNK_TOKENS = old_chunk
+        self.assertIs(ret_moe, got_moe)
+        self.assertIs(ret_exp, got_exp)
+        self.assertEqual(got_moe.data_ptr(), ptr)
+        self.assertLess((ref_moe - got_moe).abs().max().item(), 1e-5)
+        self.assertLess((ref_exp - got_exp).abs().max().item(), 1e-5)
+
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 24))
+        try:
+            Expert._INFER_CHUNK_TOKENS = 5
+            with torch.no_grad():
+                fast = model(input_ids=ids)["logits"]
+        finally:
+            Expert._INFER_CHUNK_TOKENS = old_chunk
+        with torch.enable_grad():
+            ref = model(input_ids=ids)["logits"]
+        self.assertLess((fast - ref).abs().max().item(), 1e-5)
+
+    def test_r12_mla_chunked_window_matches_full(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.sliding_window = 12
+        cfg.index_topk = 16
+        cfg.attention_sink = True
+        cfg.qk_norm_per_head = True
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 77))
+        old_chunk = MLAttention._INFER_CHUNK_TOKENS
+        try:
+            with torch.no_grad():
+                MLAttention._INFER_CHUNK_TOKENS = 13
+                y_chunk = model(input_ids=ids)["logits"]
+                MLAttention._INFER_CHUNK_TOKENS = 10 ** 9
+                y_full = model(input_ids=ids)["logits"]
+            # 空 cache 首次 prefill 也必须保持完整历史缓存语义（k/v/idx_k 形状与数值）。
+            c_chunk = KVCache(len(cfg.execution_schedule()))
+            c_full = KVCache(len(cfg.execution_schedule()))
+            with torch.no_grad():
+                MLAttention._INFER_CHUNK_TOKENS = 13
+                yc = model(input_ids=ids, past_key_values=c_chunk)["logits"]
+                MLAttention._INFER_CHUNK_TOKENS = 10 ** 9
+                yf = model(input_ids=ids, past_key_values=c_full)["logits"]
+        finally:
+            MLAttention._INFER_CHUNK_TOKENS = old_chunk
+        self.assertLess((y_chunk - y_full).abs().max().item(), 1e-5)
+        self.assertLess((yc - yf).abs().max().item(), 1e-4)
+        mla_cache_chunk = c_chunk.layers[3]
+        mla_cache_full = c_full.layers[3]
+        for key in ("k", "v", "idx_k"):
+            self.assertEqual(mla_cache_chunk[key].shape, mla_cache_full[key].shape)
+            self.assertLess(
+                (mla_cache_chunk[key] - mla_cache_full[key]).abs().max().item(), 1e-5
+            )
+
+        # 直接测 attention：无 sink、NoPE、batch=2，确保分块滚动尾窗本身等价。
+        cfg2 = tiny_cfg()
+        cfg2.sliding_window = 8
+        cfg2.attention_sink = False
+        attn = MLAttention(cfg2, 0, None, use_indexer=False, window=8, use_rope=False).eval()
+        x = torch.randn(2, 37, cfg2.hidden_size)
+        rot = RotaryEmbedding(cfg2.qk_rope_head_dim, cfg2.max_position_embeddings,
+                              cfg2.rope_theta, cfg2.yarn_factor)
+        cos, sin = rot(torch.arange(37).unsqueeze(0).expand(2, -1))
+        with torch.no_grad():
+            attn._INFER_CHUNK_TOKENS = 10 ** 9
+            a_full = attn(x, cos, sin)
+            attn._INFER_CHUNK_TOKENS = 10
+            a_chunk = attn(x, cos, sin)
+        self.assertLess((a_full - a_chunk).abs().max().item(), 1e-5)
+
+    def test_r12_rotary_inplace_and_mamba_state_owned(self):
+        torch.manual_seed(0)
+        x = torch.randn(2, 4, 17, 16)
+        cos = torch.randn(2, 17, 8)
+        sin = torch.randn(2, 17, 8)
+        y_ref = apply_rotary(x, cos, sin)
+        y = x.clone()
+        ret = apply_rotary_inplace(y, cos, sin)
+        self.assertIs(ret, y)
+        self.assertLess((y - y_ref).abs().max().item(), 1e-5)
+
+        xc = torch.randn(2, 70, 4, 8)
+        dt = torch.rand(2, 70, 4) * 0.1 + 0.01
+        A = -torch.rand(4)
+        Cc = torch.randn(2, 70, 4)
+        D = torch.ones(4)
+        _, st = chunked_mamba2_scan(xc, dt, A, Cc, D, chunk_size=16)
+        self.assertTrue(st.is_contiguous())
+        self.assertLessEqual(
+            st.untyped_storage().nbytes(), st.numel() * st.element_size()
+        )
 
 
 if __name__ == "__main__":

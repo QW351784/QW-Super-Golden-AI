@@ -78,6 +78,20 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R12 已落地（同能力、零接口变化；推理残差融合 + 分块窗口 MLA prefill + RoPE 临时量压缩）
+
+> 仍保持锁定 `config.json`、参数量、对象、KV cache 完整历史语义与形状、显存/内存预算口径不变；没有新增内存/显存预算，也没有裁剪或改写 KV cache。分块、原地累加与滚动尾窗只在 `torch.no_grad()` 推理启用，训练/求梯度保持原 out-of-place 自动微分路径。`inputs_embeds` 由调用方传入时仍先 clone 保护，不会被原地残差写回污染。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R12-1 | **去掉 `input_ids` 推理路径的多余整段 embedding clone** | `FusionModel.forward` 用 `caller_embeds = inputs_embeds is not None` 记录来源，只对调用方直接传入且未被多模态注入替换的 `inputs_embeds` 做 clone；内部 `embed_tokens(input_ids)` 产生的张量直接进入残差流 | 默认 170,929 上下文 fp16 下，每次 `input_ids` 推理少 clone 一份 `[1,T,8192]` **2.61 GiB** 及一次整段拷贝；`test_r10_inputs_embeds_not_mutated_and_fp16_mla_rotary` 继续通过 |
+| R12-2 | **稠密 Expert / MoE 推理输出分块原地累加进残差** | 新增 `Expert.add_into_residual` 与 `MoE.add_into_residual`，`FusionBlock` 推理在首段残差 `x` 上直接调用：稠密层逐 token 块计算 `norm2`+专家并原地加回；MoE 第一遍分块算 norm/router/topk/down（不落整份 norm），路由专家分组算完 `routed` 后第二遍分块重算 RMSNorm 并算 shared/up，直接按原加法顺序 `residual + (up + shared)` 原地写回 | 默认 170,929 上下文 fp16 粗估：MoE 单层不再保留整份 `[B,T,H]` 的 norm2、shared、up、MoE 输出（各约 **2.61 GiB**），单层峰值约 **6.65 -> 4.2 GiB**；2 个 Dense 层不再保留整份 norm2 与专家输出（每层共约 **5.2 GiB**）。合成对照（hidden=512、T=16384、fp32）：MoE 峰值 RSS 增量 **144.4 -> 70.3 MiB（-51%）**、耗时 **831 -> 548 ms（约 1.52×）**；Dense **130.8 -> 120.9 MiB（-8%）**、耗时 **1262.6 -> 1097.5 ms（约 -13%）** |
+| R12-3 | **MLA 长 prefill 滑窗快路径按 4096 token 分块 + 滚动尾窗** | `MLAttention._forward_chunked_window`：逐块做 q/kv_a/kv_b/rope/qk-norm/窗口注意力/o_proj，只把上一块尾部 `window` 个 k/v 传下一块（局部 `position_offset` 复用 `_attend_windowed`），输出直接写入整段 out 缓冲；`past` 为空/空 dict 的首次 prefill 也支持，仍写出与原实现同形状的完整历史 `k`/`v`/`idx_k` 缓存；非空历史 cache、外部 mask、`reuse_sparse` 等继续走原路径 | 默认配置 24 个 MLA 层、window=128、index_topk=256 满足快路径条件；T=170,929 fp16 下不再同时展开整段 `q`/`k`/`v`/`out_bt`（各约 **2.61 GiB**）与 `kv_a`（约 **1.32 GiB**），块工作区约 **0.4–0.5 GiB**、滚动尾窗仅约 **4 MiB**；空 cache 首次 prefill 仍保留完整 k/v 缓存，后续增量解码语义不变。合成对照（hidden=512、heads=8、T=8192、window=128、fp32）：峰值 RSS 增量 **80.7 -> 69.3 MiB（-14%）**、耗时 **263.3 -> 254.6 ms**；tiny 分块等价单测误差 <1e-5，空 cache 预填缓存 k/v/idx_k 数值误差 **0**、logits 误差 7.6e-6 |
+| R12-4 | **RoPE 原地旋转保持逐位运算顺序并压缩临时量** | `apply_rotary_inplace` 改为只保留一份 `x1` 旧值与一份 `x2*sin` 半尺寸临时量（两份半尺寸），其余乘/减/加全部原地完成，且保持与 `apply_rotary` 相同的乘法与加法顺序 | 与 `apply_rotary` 逐位相等（fp32 测试误差 **0**），整段 tiny logits/grad/cache 与 R11 对照误差 **0**；默认 170,929 fp16 下 `[1,64,T,32]` 半尺寸约 **0.652 GiB**，单次 q 或 k 旋转峰值临时量由约 **2.6 GiB** 降到约 **1.3 GiB**（少约 1.3 GiB/次），同时避免 `a/b` 两份结果及中间乘积拷贝 |
+| R12-5 | **Mamba scan 尾状态 owned clone + Delta 块掩码原地清零** | `chunked_mamba2_scan` 的 `state = st[:, -1].clone()` 让返回/缓存状态不再作为 `[B,C,H,P]` 块缓冲视图；`chunked_gated_delta_rule` 两处 `torch.where(mask, value, zeros_like(kk))` 改为先算值再 `masked_fill_` 清零上三角 | 默认每层 Mamba state 只持 `[B,H,P]`（约 **32 KiB**），不再拖住 64-token 块缓冲（约 **2 MiB/层**，24 层约 **47 MiB**）；Delta 每块少两份 `[B,H,C,C]` 的 `zeros_like`/where 临时量。单测验证 state 存储独立且数值不变 |
+
+**R12 验证**：70 项单测全部通过（新增 3 项：MoE/Dense 原地残差累加与 FusionModel 分块对照、MLA 分块滑窗及空 cache 首次 prefill 与缓存 k/v/idx_k 对照、RoPE 原地逐位相等与 Mamba state 独立存储）；`test_forward.py` 通过（145 个参数张量有梯度、30 步 loss 31.709 -> 0.000、多模态前向 OK）；参数统计仍为总参 **10028.63B**、纯文本激活 **877.99B**、含视觉/音频/MTP **880.27B**；`ported/bench_fast_paths.py` 10 组基准正常。与 R11 参考源码 `/tmp/modeling_fusion_r11.py` 逐项对照 tiny 模型：no_grad logits、启用梯度 logits、训练 loss、全部参数梯度、缓存增量输出最大误差均为 **0**；`inputs_embeds` 未被修改；KV cache 形状/历史长度/锁定配置/预算口径均未改动。
+
 ## 4. 2026-12-27 R11 已落地（同能力、零接口变化；长上下文分块推进 + 缓存尾状态去视图 + MLA 投影拆分）
 
 > KV cache 仍保持完整历史语义与形状，未裁剪、未改写；配置、锁定预算口径、参数量、对象与模型能力不变。训练/求梯度路径继续走原 out-of-place 写法，分块与原位缓冲复用只在推理启用；`_attend_windowed` 的 sink 偏置/kv 缓冲复用也只在 `no_grad` 下启用，训练多块反传保持一次性临时张量。
