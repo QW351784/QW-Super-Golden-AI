@@ -31,15 +31,14 @@ jobs:
       - name: Run paq8px -10LT single core
         run: |
           set -x
-          for n in full distill; do
+          for n in esd; do
             /usr/bin/time -f "paq_${n} rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT out/$n.tar out/$n.tar.paq8px || true
           done
           ls -l out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: compress-results
+          name: compress-results-esd
           path: |
-            out/full.tar.paq8px
-            out/distill.tar.paq8px
+            out/esd.tar.paq8px
           if-no-files-found: warn
