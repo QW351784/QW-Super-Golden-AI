@@ -1,0 +1,84 @@
+name: compress-order-test
+on:
+  push:
+    branches: [compress-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  order_a_l5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage and order A (extension-grouped) + paq8px -10LT lstm5
+        run: |
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          repo=Path.cwd()
+          base=Path('/tmp/stage/esd')
+          full=sorted(p.relative_to(base) for p in (base/'QW-Super-Golden-AI').rglob('*') if p.is_file())
+          dist=sorted(p.relative_to(base) for p in (base/'QW-Super-Golden-AI-Distill').rglob('*') if p.is_file())
+          order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          key=lambda p:(order.get(Path(p).suffix.lower(),9), str(p))
+          lines=['QW-Super-Golden-AI','QW-Super-Golden-AI-Distill']+[str(p) for p in sorted(full,key=key)]+[str(p) for p in sorted(dist,key=key)]
+          Path('/tmp/orderA.list').write_text('\n'.join(lines)+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/esd_orderA.tar'),'-T','/tmp/orderA.list'],cwd=base,check=True)
+          PY
+          ls -l out
+          /usr/bin/time -f "orderA_l5 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 out/esd_orderA.tar out/esd_orderA.tar.paq8px || true
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orderA-l5
+          path: out/esd_orderA.tar.paq8px
+          if-no-files-found: warn
+
+  order_b_l5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage and order B (size-desc) + paq8px -10LT lstm5
+        run: |
+          python3 .github/scripts/stage.py
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          repo=Path.cwd()
+          base=Path('/tmp/stage/esd')
+          full=[p.relative_to(base) for p in (base/'QW-Super-Golden-AI').rglob('*') if p.is_file()]
+          dist=[p.relative_to(base) for p in (base/'QW-Super-Golden-AI-Distill').rglob('*') if p.is_file()]
+          key=lambda p:(-(base/p).stat().st_size, str(p))
+          lines=['QW-Super-Golden-AI','QW-Super-Golden-AI-Distill']+[str(p) for p in sorted(full,key=key)]+[str(p) for p in sorted(dist,key=key)]
+          Path('/tmp/orderB.list').write_text('\n'.join(lines)+'\n')
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf',str(repo/'out/esd_orderB.tar'),'-T','/tmp/orderB.list'],cwd=base,check=True)
+          PY
+          ls -l out
+          /usr/bin/time -f "orderB_l5 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 out/esd_orderB.tar out/esd_orderB.tar.paq8px || true
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orderB-l5
+          path: out/esd_orderB.tar.paq8px
+          if-no-files-found: warn
