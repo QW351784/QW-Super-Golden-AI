@@ -78,6 +78,21 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R11 已落地（同能力、零接口变化；长上下文分块推进 + 缓存尾状态去视图 + MLA 投影拆分）
+
+> KV cache 仍保持完整历史语义与形状，未裁剪、未改写；配置、锁定预算口径、参数量、对象与模型能力不变。训练/求梯度路径继续走原 out-of-place 写法，分块与原位缓冲复用只在推理启用；`_attend_windowed` 的 sink 偏置/kv 缓冲复用也只在 `no_grad` 下启用，训练多块反传保持一次性临时张量。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R11-1 | **修复 conv 尾状态缓存拖住整段缓冲的视图泄漏** | `_depthwise_causal_conv` 缓存 `past["conv_tail"]` 时改为 `tail.clone(memory_format=torch.contiguous_format)`，只保留 `[B,d,ks-1]` 的独立小张量 | 旧实现把切片视图放进 cache：默认 170,929 上下文 fp16 下，每个 Delta 层拖住 `norm1` 输入缓冲约 **2.61 GiB**（48 层约 125 GiB），每个 Mamba-2 层拖住整份 `in_proj` 缓冲 `[B,T,32960]` 约 **10.49 GiB**（24 层约 252 GiB），带 cache 的预填充根本放不下；修复后每层只保留 **KB 级** 尾状态，后续增量卷积数值不变 |
+| R11-2 | **Mamba-2 长序列推理按时间块推进** | `chunked_mamba2_scan` 新增可选初始 `state`；`Mamba2Block._forward_chunked_inference` 以 4096 token 为块，conv 尾状态与 scan 状态跨块连续传递，块内直接投影/卷积/scan/norm/门控/输出；任一块非有限返回 `None` 交回原整段路径兜底；训练与缓存已存在 state 的增量解码保持原路径 | 单块不再展开整段 `proj/xc/y4/z/gate`；默认 170,929 上下文 fp16 单层块内活跃粗估由 R10 的 **20.93 GiB** 降到约 **5.7 GiB**（输出+输入 5.22 GiB + 4096-token 块工作区约 0.5 GiB）。合成对照（hidden=512、T=16384、fp32、B=1）：独立进程峰值 RSS 增量 **387.3 -> 220.9 MiB（-43%）**，前向耗时 **1770 -> 1172 ms（-34%）** |
+| R11-3 | **Gated DeltaNet 长序列推理按时间块推进** | `GatedDeltaNet._forward_chunked_inference` 以 4096 token 为块连续传递 conv 尾状态与 delta state；推理块内投影/归一化/分块 delta rule/输出投影逐块完成；无 cache 且 CUDA 检测到 FLA 可用时仍优先整段 FLA 核，缓存已存在 state 的增量走原路径 | 不再同时展开整段 `xc` 与 `q/k/v`；默认 fp16 单层活跃粗估约 **6.52 -> 5.5 GiB**。合成对照（hidden=512、delta 512、T=16384、fp32）：峰值 RSS 增量 **196.5 -> 136.9 MiB（-30%）**，耗时 **1014 -> 721 ms（-29%）** |
+| R11-4 | **Expert / Engram 长序列 token 分块** | `Expert.forward` 仅对 3D `[B,T,d]` 输入（shared/dense expert）按 4096 token 分块，分块 `w2` 直接 `matmul(..., out=slice)` 写入输出缓冲，路由专家 2D 小组保持原路径；`Engram.forward` 推理按 8192 token 查表并直接 `matmul(..., out=slice)` 投影 | 默认共享/稠密 Expert 的 `[B,T,8200]` 门控/中间激活由各约 **2.61 GiB** 降到每块约 **0.0625 GiB**；按 R10 同口径粗估 MoE 单层活跃约 **9.13 -> 6.65 GiB**，2 个 Dense 层单层中间量约 **10.43 -> 5.4 GiB**；Engram 少整段 `[B,T,2048]` 约 **0.65 GiB** 激活。合成对照：Expert 峰值 RSS 增量 **595.1 -> 227.0 MiB（-62%）**，耗时 **2198 -> 1940 ms（-12%）**；Engram 峰值 RSS 增量 **80.6 -> 64.8 MiB（-20%）**（2048 维/32K token 对照耗时 1453 -> 1259 ms，小尺寸合成因块数少约慢 5%） |
+| R11-5 | **MLA 长 prefill 拆分 kv 投影 + 窗口 sink 偏置/缓冲复用 + 提前释放输入** | 推理 `t>=256` 时按 `kv_b_proj.weight` 的 head 分组拆成 nope/v 两次 `F.linear`，不再先落整份 `kv` 再让 v 视图拖住；解码仍保留单 GEMM 避免整理权重开销。`simple_window` 的 gate/idx_k 在 `kv_b_proj` 前计算并提前 `del x`；`_attend_window_block` 推理复用带零槽 k/v 缓冲与缓存 sink 偏置（`keep_key`/dtype 分组），训练回退 `_attend_sdpa` | 默认 fp16 MLA 层：不再分配整份 `kv_b_proj` 组合缓冲约 **3.91 GiB**，窗口局部活跃峰值粗估约 **13.06 -> 10.45 GiB**；154 块窗口不再每块分配/清零 4D bias 与复制拼接 k/v。合成对照（hidden=512、T=8192、window=128、fp32）：峰值 RSS 增量 **189.6 -> 145.6 MiB（-23%）**，耗时 **436 -> 389 ms（-11%）** |
+| R11-6 | **MoE 调度临时量释放 + 缓存尾 token 去视图 + scan 续跑接口** | `_dispatch_grouped` 求完 `unique_consecutive` 后立即 `del order, sorted_e`，`MoE.forward` dispatch 后 `del z, idx, w`；`cache.last_ids` 改 clone 避免拖住整段 `input_ids`；`chunked_mamba2_scan(..., state=...)` 支持状态续跑 | 降低路由调度峰值临时占用（`order/sorted_e/sorted_idx/w` 级约数百 MiB）；预填充长序列后缓存不再持有输入 ids 视图；状态续跑单测误差 <1e-5 |
+
+**R11 验证**：67 项单测全部通过（新增 6 项：conv 尾缓存独立小张量、Mamba/Delta 长序列分块等价与续解、scan 初始 state 续跑、Expert/Engram 分块等价、多块窗口训练梯度对照、缓存尾状态不拖整段缓冲）；`test_forward.py` 通过（145 个参数张量有梯度、30 步 loss 31.709 -> 0.000、多模态前向 OK）；参数统计仍为总参 **10028.63B**、纯文本激活 **877.99B**、含视觉/音频/MTP **880.27B**；`ported/bench_fast_paths.py` 10 组基准正常。与 R10 参考实现逐项对照：tiny 模型 no_grad logits、grad-enabled logits、训练 loss、全部参数梯度、缓存增量输出最大误差均为 **0**；长序列分块 fp32 对照 Mamba 2.4e-7、Delta 9.3e-9、Expert 1.0e-7、Engram 3.6e-7、MLA 拆分投影 **0**；所有 KV cache 形状/历史长度/锁定配置/预算口径均未改动。
+
 ## 4. 2026-12-26 R10 已落地（同能力、零接口变化；继续压缩 prefill / 推理活跃张量与拷贝）
 
 > KV cache 仍保持完整历史语义与形状，未裁剪、未改写；配置、锁定预算口径、参数量与模型能力不变。R10 的原地分支只在 `torch.no_grad()` 推理下启用，训练/求梯度路径继续走原 out-of-place 写法。与 R9 逐项对照：no_grad logits、grad-enabled logits、训练 loss、全部参数梯度、预填充/增量 KV cache 最大误差均为 **0**。

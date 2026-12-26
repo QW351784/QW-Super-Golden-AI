@@ -14,8 +14,10 @@ if str(ROOT) not in sys.path:
 from modeling_fusion import (
     DSIndexer,
     Engram,
+    Expert,
     FusionConfig,
     FusionModel,
+    GatedDeltaNet,
     Mamba2Block,
     MLAttention,
     MoE,
@@ -443,6 +445,120 @@ class TestFastPaths(unittest.TestCase):
         self.assertIn("cosine", res)
         self.assertGreater(res["cosine"], 0.99)
         self.assertGreaterEqual(res["top1_agreement"], 0.9)
+
+    def test_r11_conv_tail_cache_is_small_owned_tensor(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        delta = GatedDeltaNet(cfg).eval()
+        mamba = Mamba2Block(cfg).eval()
+        x = torch.randn(1, 64, cfg.hidden_size)
+        with torch.no_grad():
+            p_delta, p_mamba = {}, {}
+            delta(x, past=p_delta)
+            mamba(x, past=p_mamba)
+        for p in (p_delta, p_mamba):
+            tail = p["conv_tail"]
+            self.assertTrue(tail.is_contiguous())
+            self.assertLessEqual(
+                tail.untyped_storage().nbytes(), tail.numel() * tail.element_size()
+            )
+
+    def test_r11_chunked_mamba_and_delta_match_full_prefill_and_decode(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        x = torch.randn(1, 513, cfg.hidden_size)
+        x_next = torch.randn(1, 1, cfg.hidden_size)
+        for cls in (GatedDeltaNet, Mamba2Block):
+            blk = cls(cfg).eval()
+            with torch.no_grad():
+                blk._INFER_CHUNK_TOKENS = 10 ** 9
+                p0 = {}
+                y0 = blk(x, past=p0)
+                blk._INFER_CHUNK_TOKENS = 128
+                p1 = {}
+                y1 = blk(x, past=p1)
+                self.assertLess((y0 - y1).abs().max().item(), 1e-5)
+                self.assertLess((p0["state"] - p1["state"]).abs().max().item(), 1e-5)
+                self.assertLess((p0["conv_tail"] - p1["conv_tail"]).abs().max().item(), 1e-5)
+                a = blk(x_next, past=p0)
+                b = blk(x_next, past=p1)
+            self.assertLess((a - b).abs().max().item(), 1e-5)
+            self.assertLess((p0["state"] - p1["state"]).abs().max().item(), 1e-5)
+
+    def test_r11_chunked_mamba_scan_accepts_initial_state(self):
+        torch.manual_seed(0)
+        b, t, h, p = 2, 19, 4, 8
+        xc = torch.randn(b, t, h, p)
+        dt = torch.rand(b, t, h) * 0.1 + 0.01
+        A = -torch.rand(h)
+        Cc = torch.randn(b, t, h)
+        D = torch.ones(h)
+        y_all, st_all = chunked_mamba2_scan(xc, dt, A, Cc, D)
+        y1, st1 = chunked_mamba2_scan(xc[:, :7], dt[:, :7], A, Cc[:, :7], D)
+        y2, st2 = chunked_mamba2_scan(
+            xc[:, 7:], dt[:, 7:], A, Cc[:, 7:], D, state=st1
+        )
+        self.assertLess((torch.cat([y1, y2], dim=1) - y_all).abs().max().item(), 1e-5)
+        self.assertLess((st2 - st_all).abs().max().item(), 1e-5)
+
+    def test_r11_chunked_expert_and_engram_match_full(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        exp = Expert(cfg.hidden_size, cfg.intermediate_size).eval()
+        exp2 = Expert(cfg.hidden_size, cfg.intermediate_size, non_gated_relu2=True).eval()
+        x = torch.randn(2, 70, cfg.hidden_size)
+        for mod in (exp, exp2):
+            with torch.no_grad():
+                mod._INFER_CHUNK_TOKENS = 10 ** 9
+                y0 = mod(x)
+                mod._INFER_CHUNK_TOKENS = 32
+                y1 = mod(x)
+            self.assertLess((y0 - y1).abs().max().item(), 1e-5)
+        eng = Engram(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 70))
+        with torch.no_grad():
+            eng._INFER_CHUNK_TOKENS = 10 ** 9
+            e0 = eng(ids)
+            eng._INFER_CHUNK_TOKENS = 32
+            e1 = eng(ids)
+        self.assertLess((e0 - e1).abs().max().item(), 1e-5)
+
+    def test_r11_cached_prefill_does_not_retain_projection_buffers(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        mamba = Mamba2Block(cfg).eval()
+        delta = GatedDeltaNet(cfg).eval()
+        x = torch.randn(1, 64, cfg.hidden_size)
+        with torch.no_grad():
+            pm, pd = {}, {}
+            mamba(x, past=pm)
+            delta(x, past=pd)
+        # cache 里只保留 k-1 个尾 token，不能把整段 proj/x 缓冲拖进缓存。
+        self.assertEqual(pm["conv_tail"].shape[-1], mamba.conv.kernel_size[0] - 1)
+        self.assertEqual(pd["conv_tail"].shape[-1], delta.conv.kernel_size[0] - 1)
+        self.assertLess(pm["conv_tail"].untyped_storage().nbytes(), x.numel() * x.element_size())
+        self.assertLess(pd["conv_tail"].untyped_storage().nbytes(), x.numel() * x.element_size())
+
+    def test_r11_windowed_attention_multiblock_grad_matches_manual(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.sliding_window = 8
+        cfg.attention_sink = True
+        attn = MLAttention(cfg, 0, None, use_indexer=False, window=8, use_rope=False).eval()
+        q = torch.randn(1, 4, 20, cfg.head_dim, requires_grad=True)
+        k = torch.randn(1, 4, 20, cfg.head_dim, requires_grad=True)
+        v = torch.randn(1, 4, 20, cfg.v_head_dim, requires_grad=True)
+        out = attn._attend_windowed(q, k, v, 0)
+        out.sum().backward()
+        gq, gk, gv = q.grad.clone(), k.grad.clone(), v.grad.clone()
+        q.grad = k.grad = v.grad = None
+        qp = torch.arange(20)
+        keep = (qp[None, :] <= qp[:, None]) & (qp[None, :] >= qp[:, None] - 8)
+        ref = attn._attend_manual(q, k, v, keep[None, None])
+        ref.sum().backward()
+        self.assertLess((gq - q.grad).abs().max().item(), 1e-5)
+        self.assertLess((gk - k.grad).abs().max().item(), 1e-5)
+        self.assertLess((gv - v.grad).abs().max().item(), 1e-5)
 
 
 if __name__ == "__main__":

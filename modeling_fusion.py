@@ -11,6 +11,7 @@ Mamba-2、latent MoE、Engram、MTP、视觉/音频编码器，可按配置裁�
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 from dataclasses import dataclass, field, asdict
@@ -336,15 +337,18 @@ def chunked_mamba2_scan(
     D: torch.Tensor,
     chunk_size: int = 64,
     return_finite: bool = False,
+    state: Optional[torch.Tensor] = None,
 ):
     """Mamba-2 对角循环的分块并行 scan（数学等价，仅把 T 次 Python 循环降为 T/chunk 次）。
 
     xc: [B,T,H,P]；dt: [B,T,H]；A: [H]（负值）；Cc: [B,T,H]；D: [H]。
     递推：state_t = exp(dt_t*A) * state_{t-1} + dt_t * xc_t；y_t = Cc_t * state_t + D * xc_t。
-    块内用 cumulative product / sum 一次算完，块间只传 state。
+    块内用 cumulative product / sum 一次算完，块间只传 state；可选传入初始 state
+    以支持把长序列分段时间块连续推进（状态与整段一次计算保持同一语义）。
     """
     b, t, h, p = xc.shape
-    state = xc.new_zeros(b, h, p)
+    if state is None:
+        state = xc.new_zeros(b, h, p)
     # 预分配输出并逐块写入，避免 list 累积后再 cat 的整份输出二次拷贝与峰值翻倍；
     # a/b_term 也在块内即时计算，避免再额外保留 [B,T,H,P] 与 [B,T,H] 的全长中间量。
     y = xc.new_empty(b, t, h, p)
@@ -373,6 +377,16 @@ def chunked_mamba2_scan(
 
 
 _FLA_DISABLED = False
+
+
+def _fla_likely_available() -> bool:
+    """无缓存长 prefill 是否应优先保留 FLA 整段 CUDA 核（避免分块后失去内核加速）。"""
+    if _FLA_DISABLED:
+        return False
+    try:
+        return importlib.util.find_spec("fla.ops.gated_delta_rule") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def try_fla_gated_delta(q, k, v, beta, alpha):
@@ -633,6 +647,35 @@ class MLAttention(nn.Module):
         bias[..., 0] = self.sink.to(q.dtype).view(1, h, 1)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
 
+    def _attend_window_block(self, q, k, v, keep, keep_key, cache):
+        """单个窗口块的 SDPA；推理复用 sink 偏置与带零槽的 k/v 缓冲，数值与 _attend_sdpa 相同。"""
+        if self.sink is None or cache is None:
+            # 无 sink 或训练/求梯度路径：保持一次性临时张量，绝不跨 query 块复用会被
+            # autograd 保存的 k/v 缓冲或 bias，避免多块训练反传时原地改写版本冲突。
+            return self._attend_sdpa(q, k, v, keep, sink_augmented=False)
+        b, h, t, _ = q.shape
+        klen = k.shape[2]
+        buf_key = (klen, k.shape[-1], v.shape[-1], q.dtype, q.device)
+        ka, va = cache.get(buf_key, (None, None))
+        if ka is None:
+            ka = k.new_zeros(b, h, klen + 1, k.shape[-1])
+            va = v.new_zeros(b, h, klen + 1, v.shape[-1])
+            cache[buf_key] = (ka, va)
+        ka[:, :, 1:].copy_(k)
+        va[:, :, 1:].copy_(v)
+        bias = None
+        if keep_key is not None:
+            bias_key = ("bias", keep_key, q.dtype)
+            bias = cache.get(bias_key)
+        if bias is None:
+            bias_b = 1 if keep.shape[0] == 1 else b
+            bias = torch.zeros(bias_b, h, t, klen + 1, dtype=q.dtype, device=q.device)
+            bias[..., 1:].masked_fill_(~keep, float("-inf"))
+            bias[..., 0] = self.sink.to(q.dtype).view(1, h, 1)
+            if keep_key is not None:
+                cache[bias_key] = bias
+        return F.scaled_dot_product_attention(q, ka, va, attn_mask=bias, dropout_p=0.0, is_causal=False)
+
     def _attend_windowed(self, q, k, v, position_offset: int, key_mask: Optional[torch.Tensor] = None,
                          out_bt: Optional[torch.Tensor] = None):
         """因果 + 滑窗掩码的分块 SDPA：每个 query 块只取可见 key 区间，数学等价。
@@ -649,6 +692,9 @@ class MLAttention(nn.Module):
         # 预分配输出并逐块写入，省掉各块输出 list + cat 的整份注意力输出二次拷贝
         out = q.new_empty(b, h, t, v.shape[-1]) if out_bt is None else out_bt
         keep_cache = {}
+        # sink 开启时同一形状的窗口块掩码与 sink 偏置完全相同：长 prefill 逐块复用
+        # 偏置张量，并用预分配的 k/v 零槽缓冲覆盖写入，避免每块重新分配/清零/拼接。
+        sdpa_cache = {} if (self.sink is not None and not torch.is_grad_enabled()) else None
         for start in range(0, t, block):
             end = min(start + block, t)
             qs = position_offset + start
@@ -682,7 +728,9 @@ class MLAttention(nn.Module):
                     keep = keep & key_mask[:, :, :, k0:k1]
                 elif keep_key is not None:
                     keep_cache[keep_key] = keep
-            block_out = self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False)
+            block_out = self._attend_window_block(
+                qb, kb, vb, keep, keep_key if key_mask is None else None, sdpa_cache
+            )
             if out_bt is None:
                 out[:, :, start:end] = block_out
             else:
@@ -695,18 +743,11 @@ class MLAttention(nn.Module):
         b, t, _ = x.shape
         q = self.q_b_proj(self.q_a_proj(x)).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         kv_a = self.kv_a_proj(x)
-        kv_c, k_rope = kv_a[..., : self.cfg.kv_lora_rank], kv_a[..., self.cfg.kv_lora_rank:]
-        kv = self.kv_b_proj(kv_c).view(b, t, self.n_heads, self.nope_dim + self.v_head_dim)
-        k_nope, v = kv[..., : self.nope_dim], kv[..., self.nope_dim:]
-        k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
-        k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
-        v = v.transpose(1, 2)
-        # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
-        del kv_a, kv_c, k_rope, k_nope, kv
+        # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在 q/kv_a
+        # 投影后即可用最后一次 x 算 gate 与缓存 idx_k，并立刻释放 [B,T,H] 输入；这样后续
+        # kv_b_proj 展开与 k 拼接、注意力、o_proj 都不再与输入激活重叠（默认上下文
+        # 170,929 fp16 少常驻约 2.61 GiB）。其余路径保持原有惰性计算顺序。
         inference = not torch.is_grad_enabled()
-        # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在此即可
-        # 用最后一次 x 算 gate 与缓存 idx_k，随后释放 [B,T,H] 输入，避免它和后面的
-        # q/k 旋转、注意力输出及 o_proj 同时常驻；其余路径保持原有惰性计算顺序。
         simple_window = (
             inference and self.use_sdpa and self.window > 0 and mask is None
             and reuse_sparse is None and (self.indexer is None or self.indexer_fast_ok)
@@ -719,6 +760,31 @@ class MLAttention(nn.Module):
             if self.indexer is not None and past is not None:
                 early_idx_k = self.indexer.k_proj(x)
             del x
+        kv_c, k_rope = kv_a[..., : self.cfg.kv_lora_rank], kv_a[..., self.cfg.kv_lora_rank:]
+        if inference and t >= 256:
+            # 长 prefill：把单次 [kv_lora] -> [H*(nope+V)] 投影拆成 nope/v 两次输出，
+            # 避免先落一份完整的 kv 组合缓冲（默认 170,929 fp16 约 3.91 GiB）再切出
+            # v 视图把整份缓冲拖到注意力结束；只在长 prefill 走，解码仍保留单 GEMM
+            # 避免额外整理权重的开销。数学上仍是同一组 kv_b_proj 权重。
+            w = self.kv_b_proj.weight.view(self.n_heads, self.nope_dim + self.v_head_dim, -1)
+            wk = w[:, : self.nope_dim].reshape(self.n_heads * self.nope_dim, -1)
+            k_nope = F.linear(kv_c, wk).view(b, t, self.n_heads, self.nope_dim)
+            del wk
+            wv = w[:, self.nope_dim:].reshape(self.n_heads * self.v_head_dim, -1)
+            v = F.linear(kv_c, wv).view(b, t, self.n_heads, self.v_head_dim)
+            del wv
+            k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+            k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+            v = v.transpose(1, 2)
+            del kv_a, kv_c, k_rope, k_nope
+        else:
+            kv = self.kv_b_proj(kv_c).view(b, t, self.n_heads, self.nope_dim + self.v_head_dim)
+            k_nope, v = kv[..., : self.nope_dim], kv[..., self.nope_dim:]
+            k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+            k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+            v = v.transpose(1, 2)
+            # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
+            del kv_a, kv_c, k_rope, k_nope, kv
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
@@ -987,6 +1053,13 @@ def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict
     ksz = conv.kernel_size[0]
     tail_len = ksz - 1
     x_ct = x.transpose(1, 2)
+    def _store_tail(past: Optional[dict], tail: torch.Tensor):
+        # 尾状态必须拷贝成独立小张量：切片视图会把它背后的整段 [B,d,T] 输入/投影
+        # 缓冲一直拖在缓存里（长上下文、带 cache 的预填充时可达数十 GiB），而实际
+        # 只需要 [B,d,ks-1] 的尾部。拷贝量极小且不改变后续卷积读取的数值。
+        if past is not None:
+            past["conv_tail"] = tail.clone(memory_format=torch.contiguous_format)
+
     if past is not None and "conv_tail" in past:
         xs = torch.cat([past["conv_tail"], x_ct], dim=-1)
         if t == 1 and conv.groups == conv.in_channels and conv.weight.shape[1] == 1:
@@ -995,14 +1068,13 @@ def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict
                 y = y + conv.bias.view(1, -1, 1)
         else:
             y = F.conv1d(xs, conv.weight, conv.bias, groups=conv.groups)
-        past["conv_tail"] = xs[:, :, -tail_len:] if tail_len > 0 else xs[:, :, :0]
+        _store_tail(past, xs[:, :, -tail_len:] if tail_len > 0 else xs[:, :, :0])
     else:
         y = F.conv1d(
             x_ct, conv.weight, conv.bias, stride=conv.stride, padding=conv.padding,
             dilation=conv.dilation, groups=conv.groups,
         )[:, :, :t]
-        if past is not None:
-            past["conv_tail"] = x_ct[:, :, -tail_len:] if tail_len > 0 else x_ct[:, :, :0]
+        _store_tail(past, x_ct[:, :, -tail_len:] if tail_len > 0 else x_ct[:, :, :0])
     # 推理时 Silu 原地写回卷积输出，避免同形状 [B,T,d] 的整份新张量（默认 Mamba 层
     # d_inner=16384、170,929 上下文 fp16 约 5.21 GiB）；训练保留 out-of-place。
     if torch.is_grad_enabled():
@@ -1014,6 +1086,10 @@ def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict
 
 class GatedDeltaNet(nn.Module):
     """简化版 chunk 外循环的 delta rule，用于验证结构可组合性。"""
+
+    # 长序列推理按时间块推进 delta 递推与 depthwise conv（状态连续传递，数学等价），
+    # 避免一次性展开整段 [B,T,H] 输入/输出与 q/k/v 投影缓冲。
+    _INFER_CHUNK_TOKENS = 4096
 
     def __init__(self, cfg: FusionConfig):
         super().__init__()
@@ -1031,9 +1107,60 @@ class GatedDeltaNet(nn.Module):
         )
         self.o_proj = nn.Linear(self.h * self.dv, cfg.hidden_size, bias=False)
 
+    def _forward_chunked_inference(self, x, past):
+        """推理长序列按时间块推进；conv 尾状态与 Delta 状态跨块连续传递。"""
+        b, t, _ = x.shape
+        chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+        out = x.new_empty(b, t, self.o_proj.out_features)
+        state = None
+        conv_state = {}
+        if past is not None and "conv_tail" in past:
+            conv_state["conv_tail"] = past["conv_tail"]
+        for start in range(0, t, chunk):
+            end = min(start + chunk, t)
+            L = end - start
+            xc = _depthwise_causal_conv(self.conv, x[:, start:end], conv_state)
+            q = self.q_proj(xc).view(b, L, self.h, self.dk)
+            k = self.k_proj(xc).view(b, L, self.h, self.dk)
+            F.normalize(q, dim=-1, out=q)
+            F.normalize(k, dim=-1, out=k)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = self.v_proj(xc).view(b, L, self.h, self.dv).transpose(1, 2)
+            beta_t = self.beta_proj(xc)
+            alpha_t = self.alpha_proj(xc)
+            beta_t.sigmoid_()
+            alpha_t.sigmoid_()
+            beta, alpha = beta_t.transpose(1, 2), alpha_t.transpose(1, 2)
+            del xc, beta_t, alpha_t
+            out_c, state = chunked_gated_delta_rule(
+                q, k, v, beta, alpha, state=state, out_layout="bthd"
+            )
+            del q, k, v, beta, alpha
+            if b == 1:
+                torch.matmul(
+                    out_c.reshape(L, self.h * self.dv),
+                    self.o_proj.weight.t(),
+                    out=out[0, start:end],
+                )
+            else:
+                y = self.o_proj(out_c.reshape(b, L, self.h * self.dv))
+                out[:, start:end] = y
+                del y
+            del out_c
+        if past is not None:
+            past["state"] = state
+            if "conv_tail" in conv_state:
+                past["conv_tail"] = conv_state["conv_tail"]
+        return out
+
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
         inference = not torch.is_grad_enabled()
+        if (inference and t > self._INFER_CHUNK_TOKENS
+                and (past is None or "state" not in past)
+                and not (past is None and x.is_cuda and _fla_likely_available())):
+            return self._forward_chunked_inference(x, past)
         xc = _depthwise_causal_conv(self.conv, x, past)
         del x
         # 推理归一化/激活原地写回投影结果，不额外分配同形状 q/k 与 sigmoid 输出。
@@ -1184,6 +1311,10 @@ class GatedDeltaProduct(nn.Module):
 class Mamba2Block(nn.Module):
     """简化 Mamba-2：对角 A、选择性 scan、门控输出。"""
 
+    # 长上下文推理把时间维分段推进（conv 尾状态 + scan 状态连续传递，数学等价）：
+    # 避免一次性展开 [B,T,2*d_inner+3*h] 投影、卷积、scan、门控的整段激活缓冲。
+    _INFER_CHUNK_TOKENS = 4096
+
     def __init__(self, cfg: FusionConfig):
         super().__init__()
         self.h = cfg.mamba_heads
@@ -1200,6 +1331,55 @@ class Mamba2Block(nn.Module):
         self.norm = RMSNorm(self.d_inner, cfg.norm_eps)
         self.out_proj = nn.Linear(self.d_inner, cfg.hidden_size, bias=False)
 
+    def _forward_chunked_inference(self, x, past):
+        """推理长序列按时间块推进；任一块出现非有限值返回 None 交给原整段路径兜底。"""
+        b, t, _ = x.shape
+        chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+        out = x.new_empty(b, t, self.out_proj.out_features)
+        A = -torch.exp(self.A_log)
+        state = None
+        conv_state = {}
+        if past is not None and "conv_tail" in past:
+            conv_state["conv_tail"] = past["conv_tail"]
+        for start in range(0, t, chunk):
+            end = min(start + chunk, t)
+            proj = self.in_proj(x[:, start:end])
+            xs = proj[..., : self.d_inner]
+            xc = _depthwise_causal_conv(self.conv, xs, conv_state).view(b, end - start, self.h, self.p)
+            z = proj[..., self.d_inner: 2 * self.d_inner]
+            Cc = proj[..., 2 * self.d_inner + self.h: 2 * self.d_inner + 2 * self.h]
+            dt = F.softplus(proj[..., 2 * self.d_inner + 2 * self.h:] + self.dt_bias)
+            y4, state, finite = chunked_mamba2_scan(
+                xc, dt, A, Cc, self.D, return_finite=True, state=state
+            )
+            if not finite:
+                # 不改动 past：调用方会用原数值相同的整段路径重新计算并兜底。
+                return None
+            y = y4.reshape(b, end - start, self.d_inner)
+            del y4, xc, Cc, dt
+            gate = F.silu(z)
+            del z, proj, xs
+            y = self.norm(y)
+            y.mul_(gate)
+            del gate
+            if b == 1:
+                # 单 batch 的 out[:, start:end] 等价于连续二维切片，直接写入省掉块输出拷贝。
+                torch.matmul(
+                    y.reshape(end - start, self.d_inner),
+                    self.out_proj.weight.t(),
+                    out=out[0, start:end],
+                )
+            else:
+                out_c = self.out_proj(y)
+                out[:, start:end] = out_c
+                del out_c
+            del y
+        if past is not None:
+            past["state"] = state
+            if "conv_tail" in conv_state:
+                past["conv_tail"] = conv_state["conv_tail"]
+        return out
+
     def _scan_loop(self, xc, dt, A, Cc, state):
         """逐 token 参考实现：CPU 上作为 chunked scan 的数值回退，也用于单测对照。"""
         b, t, h, p = xc.shape
@@ -1215,6 +1395,11 @@ class Mamba2Block(nn.Module):
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
         inference = not torch.is_grad_enabled()
+        if (inference and t > self._INFER_CHUNK_TOKENS
+                and (past is None or "state" not in past)):
+            chunked_out = self._forward_chunked_inference(x, past)
+            if chunked_out is not None:
+                return chunked_out
         proj = self.in_proj(x)
         del x
         if inference:
@@ -1280,6 +1465,10 @@ class Mamba2Block(nn.Module):
 # ---------------------------------------------------------------------------
 
 class Expert(nn.Module):
+    # 共享/稠密专家的输入是 [B,T,d]：长上下文推理按 token 维分块，避免 [B,T,inter]
+    # 门控/中间激活整段展开；路由专家输入是 [tokens,d]（已是局部小组）保持原路径。
+    _INFER_CHUNK_TOKENS = 4096
+
     def __init__(self, dim: int, inter: int, gate_floor: float = 0.0,
                  non_gated_relu2: bool = False):
         super().__init__()
@@ -1290,18 +1479,7 @@ class Expert(nn.Module):
             self.w3 = nn.Linear(dim, inter, bias=False)
         self.gate_floor = float(gate_floor)
 
-    def forward(self, x):
-        if torch.is_grad_enabled():
-            if self.non_gated_relu2:
-                # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
-                return self.w2(F.relu(self.w1(x)).pow(2))
-            # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
-            # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
-            gate = F.silu(self.w1(x))
-            if self.gate_floor:
-                gate = gate + self.gate_floor
-            w3x = self.w3(x)
-            return self.w2(gate * w3x)
+    def _forward_inference(self, x):
         # 推理：激活/平方/乘门控全部原地写回同一份专家中间张量，并在 w2 前释放 w3x，
         # 避免 [B,T,inter] 级中间量成倍堆积；训练保持原始 out-of-place autograd 路径。
         if self.non_gated_relu2:
@@ -1319,6 +1497,47 @@ class Expert(nn.Module):
         gate.mul_(w3x)
         del w3x
         return self.w2(gate)
+
+    def _forward_inference_into(self, x, out):
+        # 分块版直接把 w2 结果写入输出缓冲，省掉块输出再拷贝一次。
+        if self.non_gated_relu2:
+            h = self.w1(x)
+            F.relu(h, inplace=True)
+            h.pow_(2)
+            torch.matmul(h, self.w2.weight.t(), out=out)
+            return
+        gate = self.w1(x)
+        F.silu(gate, inplace=True)
+        if self.gate_floor:
+            gate.add_(self.gate_floor)
+        w3x = self.w3(x)
+        gate.mul_(w3x)
+        del w3x
+        torch.matmul(gate, self.w2.weight.t(), out=out)
+
+    def forward(self, x):
+        if torch.is_grad_enabled():
+            if self.non_gated_relu2:
+                # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
+                return self.w2(F.relu(self.w1(x)).pow(2))
+            # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
+            # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
+            gate = F.silu(self.w1(x))
+            if self.gate_floor:
+                gate = gate + self.gate_floor
+            w3x = self.w3(x)
+            return self.w2(gate * w3x)
+        if x.dim() == 3:
+            b, t, d = x.shape
+            chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+            if b * t > chunk:
+                flat = x.reshape(b * t, d)
+                out = flat.new_empty(b * t, self.w2.out_features)
+                for start in range(0, b * t, chunk):
+                    end = min(start + chunk, b * t)
+                    self._forward_inference_into(flat[start:end], out[start:end])
+                return out.reshape(b, t, self.w2.out_features)
+        return self._forward_inference(x)
 
 
 class MoE(nn.Module):
@@ -1360,7 +1579,7 @@ class MoE(nn.Module):
         n_tok = b * t
         z = self.down(x).reshape(n_tok, self.down.out_features)
         routed = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
-        del z
+        del z, idx, w
         if not torch.is_grad_enabled():
             # 推理：先算 shared expert（此时 routed 仍是较小的 latent [B,T,latent]，
             # 而不是已 up 到 hidden 的结果），随后释放 x 和 routed 再做 up，显著降低
@@ -1389,6 +1608,7 @@ class MoE(nn.Module):
         sorted_tok = torch.div(order, self.k, rounding_mode="floor")
         sorted_w = flat_w[order]
         uniq, counts = torch.unique_consecutive(sorted_e, return_counts=True)
+        del order, sorted_e
         out = torch.zeros_like(z)
         start = 0
         for e, c in zip(uniq.tolist(), counts.tolist()):
@@ -1414,6 +1634,10 @@ class MoE(nn.Module):
 # ---------------------------------------------------------------------------
 
 class Engram(nn.Module):
+    # 长上下文推理按 token 分块查表+投影：避免把 [B,T, n_heads*head_dim] 的
+    # 整段嵌入激活（默认 2048 维、170,929 上下文 fp16 约 0.65 GiB）一次展开。
+    _INFER_CHUNK_TOKENS = 8192
+
     def __init__(self, cfg: FusionConfig):
         super().__init__()
         self.vocab = cfg.engram_vocab_size
@@ -1441,6 +1665,20 @@ class Engram(nn.Module):
             h = self._causal_ngram(ext)[:, -input_ids.shape[1]:]
         else:
             h = self._causal_ngram(input_ids)
+        if not torch.is_grad_enabled():
+            n_tok = h.numel()
+            chunk = max(1, int(self._INFER_CHUNK_TOKENS))
+            if n_tok > chunk:
+                flat = h.reshape(-1)
+                out = torch.empty(
+                    n_tok, self.proj.out_features,
+                    dtype=self.proj.weight.dtype, device=h.device,
+                )
+                for start in range(0, n_tok, chunk):
+                    end = min(start + chunk, n_tok)
+                    e = self.emb(flat[start:end])
+                    torch.matmul(e, self.proj.weight.t(), out=out[start:end])
+                return out.reshape(*h.shape, self.proj.out_features)
         e = self.emb(h).view(*h.shape, self.n_heads, self.head_dim)
         return self.proj(e.flatten(-2))
 
@@ -1869,7 +2107,8 @@ class FusionModel(nn.Module):
                 n = self.cfg.ngram_size - 1
                 seq = input_ids if cache.last_ids is None else torch.cat([cache.last_ids, input_ids], dim=1)
                 if seq.shape[1] >= n:
-                    cache.last_ids = seq[:, -n:]
+                    # 存独立小张量，避免缓存视图拖住整段 input_ids（预填充长序列时）
+                    cache.last_ids = seq[:, -n:].clone()
                 else:
                     cache.last_ids = torch.cat(
                         [seq.new_zeros(seq.shape[0], n - seq.shape[1]), seq], dim=1
