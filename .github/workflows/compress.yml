@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  paq10_l5_text:
+  paq10_orderA:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -20,76 +20,63 @@ jobs:
           git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
           cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
           cmake --build /tmp/paq8px/build -j2 >/dev/null
-      - name: Stage and tar
+      - name: Stage, build extension-grouped tar, run paq8px -10LT
         run: |
           python3 .github/scripts/stage.py
-      - name: Run paq8px -10LT -lstmlayers=5 -forcetext single core
-        run: |
-          set -x
-          /usr/bin/time -f "paq10l5text rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 -forcetext out/esd.tar out/esd.tar.paq8px || true
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          base=Path('/tmp/stage/esd')
+          full=sorted(p.relative_to(base) for p in (base/'QW-Super-Golden-AI').rglob('*') if p.is_file())
+          dist=sorted(p.relative_to(base) for p in (base/'QW-Super-Golden-AI-Distill').rglob('*') if p.is_file())
+          order={'.py':0,'.md':1,'.json':2,'.jinja':3,'.txt':4,'.ps1':5,'.sh':6}
+          key=lambda p:(order.get(Path(p).suffix.lower(),9), str(p))
+          lines=['QW-Super-Golden-AI','QW-Super-Golden-AI-Distill']+[str(p) for p in sorted(full,key=key)]+[str(p) for p in sorted(dist,key=key)]
+          Path('/tmp/orderA.list').write_text('\n'.join(lines)+'\n')
+          import subprocess
+          subprocess.run(['tar','--no-recursion','--format=ustar','--mtime=UTC 2026-12-26','--owner=0','--group=0','--numeric-owner','-b','1','-cf','out/esd_orderA.tar','-T','/tmp/orderA.list'],cwd=base,check=True)
+          PY
+          ls -l out
+          /usr/bin/time -f "orderA rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT out/esd_orderA.tar out/esd_orderA.tar.paq8px || true
           ls -l out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: paq10-l5-text-esd
-          path: out/esd.tar.paq8px
+          name: paq10-orderA-esd
+          path: out/esd_orderA.tar.paq8px
           if-no-files-found: warn
 
-  paq10_l5_binary:
+  cmix_full_swap:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-      - name: Build paq8px
+      - name: Build stock cmix
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake git >/dev/null
-          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
-          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
-          cmake --build /tmp/paq8px/build -j2 >/dev/null
+          sudo apt-get install -y -qq build-essential git >/dev/null
+          git clone -q --depth 1 https://github.com/byronknoll/cmix.git /tmp/cmix
+          cd /tmp/cmix && make CXX=g++ -j2 >/tmp/cmix-build.log 2>&1
       - name: Stage and tar
         run: |
           python3 .github/scripts/stage.py
-      - name: Run paq8px -10LT -lstmlayers=5 -forcebinary single core
-        run: |
-          set -x
-          /usr/bin/time -f "paq10l5bin rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 -forcebinary out/esd.tar out/esd.tar.paq8px || true
           ls -l out
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: paq10-l5-bin-esd
-          path: out/esd.tar.paq8px
-          if-no-files-found: warn
-
-  paq11_l5_text:
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build paq8px
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake git >/dev/null
-          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
-          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
-          cmake --build /tmp/paq8px/build -j2 >/dev/null
-      - name: Stage and tar
-        run: |
-          python3 .github/scripts/stage.py
-      - name: Add swapfile2 and run paq8px -11LT -lstmlayers=5 -forcetext single core
+      - name: Free disk, add 24G swap, run stock cmix single core
         run: |
           set -x
-          sudo fallocate -l 12G /swapfile2 || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=12288
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift /usr/local/share/chromium /opt/microsoft /opt/google /usr/local/share/powershell /usr/local/share/miniconda /usr/local/lib/R /usr/lib/jvm || true
+          df -h /
+          sudo fallocate -l 24G /swapfile2 || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=24576
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon /swapfile2
           free -h
-          /usr/bin/time -f "paq11l5text rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -11LT -lstmlayers=5 -forcetext out/esd.tar out/esd.tar.paq8px || true
+          df -h /
+          /usr/bin/time -f "cmix_full rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -c /tmp/cmix/dictionary/english.dic out/esd.tar out/esd.tar.cmix || true
           ls -l out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: paq11-l5-text-esd
-          path: out/esd.tar.paq8px
+          name: cmix-full-esd
+          path: out/esd.tar.cmix
           if-no-files-found: warn
