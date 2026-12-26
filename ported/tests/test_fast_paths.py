@@ -194,6 +194,92 @@ class TestFastPaths(unittest.TestCase):
             g_full = model.generate(ids[:, :7], 5, use_cache=False)
         self.assertTrue(torch.equal(g_cache, g_full))
 
+    def test_windowed_attention_and_saturated_indexer_match_full_path(self):
+        for sink in (True, False):
+            torch.manual_seed(0)
+            cfg = tiny_cfg()
+            cfg.num_hidden_layers = 2
+            cfg.attn_types = ["mla", "swa"]
+            cfg.moe_layers = [True, True]
+            cfg.sliding_window = 16
+            cfg.swa_window = 16
+            cfg.index_topk = 64          # >= window+1：索引器选择恒等于因果+窗口掩码
+            cfg.attention_sink = sink
+            model = FusionModel(cfg).eval()
+            ids = torch.randint(0, cfg.vocab_size, (2, 80))
+            with torch.no_grad():
+                fast = model(input_ids=ids)["logits"]
+                self.assertTrue(model.layers[0].attn.indexer_fast_ok)
+                # 切到手写全量 mask 路径作为参考；此时窗口内全部可见位置被选中
+                for layer in model.layers:
+                    layer.attn.use_sdpa = False
+                ref = model(input_ids=ids)["logits"]
+                for layer in model.layers:
+                    layer.attn.use_sdpa = True
+                cache = KVCache(len(cfg.execution_schedule()))
+                out = model(input_ids=ids[:, :20], past_key_values=cache)
+                chunks = [out["logits"]]
+                for i in range(20, 80):
+                    out = model(input_ids=ids[:, i:i + 1], past_key_values=cache)
+                    chunks.append(out["logits"])
+                cached = torch.cat(chunks, dim=1)
+            self.assertLess((fast - ref).abs().max().item(), 1e-4)
+            self.assertLess((fast - cached).abs().max().item(), 1e-4)
+            self.assertTrue(torch.isfinite(cached).all())
+
+    def test_shared_indexer_window_fast_path_guard(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.num_hidden_layers = 5
+        cfg.attn_types = ["delta", "mla", "mla", "mla", "mla"]
+        cfg.moe_layers = [True] * 5
+        cfg.sliding_window = 16
+        cfg.index_topk = 64
+        cfg.index_reuse_enabled = True
+        cfg.index_shared_every = 4
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 40))
+        with torch.no_grad():
+            fast = model(input_ids=ids)["logits"]
+            self.assertTrue(all(layer.attn.indexer_fast_ok
+                                for layer in model.layers if layer.attn_type == "mla"))
+            for layer in model.layers:
+                layer.attn.use_sdpa = False
+            ref = model(input_ids=ids)["logits"]
+        self.assertLess((fast - ref).abs().max().item(), 1e-4)
+
+        cfg2 = tiny_cfg()
+        cfg2.num_hidden_layers = 2
+        cfg2.attn_types = ["mla", "mla"]
+        cfg2.layer_windows = [16, 0]
+        cfg2.index_topk = 64
+        cfg2.index_reuse_enabled = True
+        cfg2.index_shared_every = 2
+        cfg2.moe_layers = [True, True]
+        m2 = FusionModel(cfg2).eval()
+        self.assertFalse(m2.layers[0].attn.indexer_fast_ok)
+        self.assertFalse(m2.layers[1].attn.indexer_fast_ok)
+
+    def test_gdp_cache_matches_full_forward(self):
+        cfg = tiny_cfg()
+        cfg.num_hidden_layers = 2
+        cfg.attn_types = ["gdp", "mla"]
+        cfg.moe_layers = [True, True]
+        cfg.gdp_steps = 3
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 10))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            cache = KVCache(len(cfg.execution_schedule()))
+            out = model(input_ids=ids[:, :6], past_key_values=cache)
+            chunks = [out["logits"]]
+            for i in range(6, 10):
+                out = model(input_ids=ids[:, i:i + 1], past_key_values=cache)
+                chunks.append(out["logits"])
+            cached = torch.cat(chunks, dim=1)
+        self.assertLess((full - cached).abs().max().item(), 1e-4)
+        self.assertTrue(torch.isfinite(cached).all())
+
     def test_speculative_matches_greedy(self):
         cfg = tiny_cfg()
         model = FusionModel(cfg).eval()

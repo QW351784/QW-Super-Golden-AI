@@ -78,6 +78,15 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R5 已落地（同能力工程优化；不改任何锁定参数）
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R5-1 | 滑窗分块 SDPA + 饱和索引器跳过 | `MLAttention._attend_windowed` / `indexer_fast_ok`；当窗口内可见位置数 ≤ indexer top-k（默认 128+1 ≤ 256）且无外部 mask/跨层复用风险时，跳过 q/score/topk，并按 query 块只计算可见 key 区间 | CPU 微基准 T=1024 / window=128：全量 mask 16.18ms → 5.11ms（**3.17×**）；单 token 解码 K=4096：0.269ms → 0.069ms（**3.92×**）；不再分配 T×T 全掩码，长上下文临时显存/内存显著下降 |
+| R5-2 | sink 缓存前置槽 + 单次掩码写入 | `_cache_append(..., leading=1)` 在 K/V 缓冲区前置 1 个 value=0 sink 槽，SDPA 直接使用 `_k_aug/_v_aug` 视图；additive bias 原地 `masked_fill_`，无 sink 时直接传 bool mask | 每步解码少一次整段 K/V `torch.cat` 与一次 bias 分配；`past["k"]` 仍是真实 token 视图、形状语义不变；容量内 `data_ptr` 不变 |
+| R5-3 | 单 token depthwise 因果卷积 | `_depthwise_causal_conv` 公共路径，DeltaNet / GDP / Mamba-2 单 token 解码改为窗口点积 + bias，多 token 仍走 F.conv1d | 微基准 0.054ms → 0.006ms（**8.65×**）；增量卷积与全量前向误差 <1e-4 |
+| R5-4 | 其余零行为变化小优化 | DeltaNet/GDP 单步 rank-1 更新合并为一次外积；MoE 排序后 token 映射用 `order // k`；Engram/PLE n-gram 改用 `F.pad` 并向量化合 head 偏移；ViT 改用 SDPA | 微基准 decode16（KV cache vs 全量）34.96ms → 27.59ms（加速比 2.71× → **3.48×**）；56 项单测通过；`test_forward.py` 通过；总参 10028.63B / 激活 877.99B 不变 |
+
 ## 4. 2026-12-26 R4 已落地（同能力工程优化；不改任何锁定参数）
 
 | # | 项 | 落点 | 结果 |

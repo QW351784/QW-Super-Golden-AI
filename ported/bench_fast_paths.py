@@ -201,6 +201,58 @@ def main():
     a, b = bench(norm_fused), bench(norm_manual)
     res["rmsnorm_fused_vs_manual_ms"] = [round(a, 2), round(b, 2), round(b / a, 2)]
 
+    # 7) 滑窗注意力：全尺寸 T×T mask vs 分块窗口（T=1024, window=128, 含 sink）
+    qw = torch.randn(1, 8, 1024, 32)
+    kw = torch.randn(1, 8, 1024, 32)
+    vw = torch.randn(1, 8, 1024, 32)
+    pos = torch.arange(1024)
+    keep_full = ((pos[None, :] <= pos[:, None]) & (pos[None, :] >= pos[:, None] - 128))[None, None]
+
+    def attn_full():
+        with torch.no_grad():
+            return attn._attend_sdpa(qw, kw, vw, keep_full, sink_augmented=False)
+
+    def attn_windowed():
+        with torch.no_grad():
+            return attn._attend_windowed(qw, kw, vw, 0)
+
+    a, b = bench(attn_full), bench(attn_windowed)
+    res["windowed_prefill_attention_vs_full_ms"] = [round(a, 2), round(b, 2), round(a / b, 2)]
+
+    # 8) 长上下文单 token 解码：全量 K=4096 mask vs 只读最后 window+1 个 key
+    q1 = torch.randn(1, 8, 1, 32)
+    kk = torch.randn(1, 8, 4096, 32)
+    vv = torch.randn(1, 8, 4096, 32)
+    keep_dec = torch.zeros(1, 1, 1, 4096, dtype=torch.bool)
+    keep_dec[..., -129:] = True
+
+    def attn_dec_full():
+        with torch.no_grad():
+            return attn._attend_sdpa(q1, kk, vv, keep_dec, sink_augmented=False)
+
+    def attn_dec_windowed():
+        with torch.no_grad():
+            return attn._attend_windowed(q1, kk, vv, 4095)
+
+    a, b = bench(attn_dec_full, 3, 20), bench(attn_dec_windowed, 3, 20)
+    res["windowed_decode_attention_vs_full_ms"] = [round(a, 3), round(b, 3), round(a / b, 2)]
+
+    # 9) depthwise 单步因果卷积：通用 conv1d vs 窗口点积
+    xc = torch.randn(1, 64, 4)
+    cw = torch.randn(64, 1, 4)
+    cb = torch.randn(64)
+
+    def conv_full():
+        with torch.no_grad():
+            return F.conv1d(xc, cw, cb, groups=64)
+
+    def conv_step():
+        with torch.no_grad():
+            return (xc * cw.reshape(1, 64, 4)).sum(dim=-1, keepdim=True) + cb.view(1, -1, 1)
+
+    a, b = bench(conv_full, 10, 300), bench(conv_step, 10, 300)
+    res["depthwise_conv_step_vs_conv1d_ms"] = [round(a, 3), round(b, 3), round(a / b, 2)]
+
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

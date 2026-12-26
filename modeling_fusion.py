@@ -470,6 +470,18 @@ class DSIndexer(nn.Module):
 
     def forward(self, x, mask=None, return_k=False):
         b, t, _ = x.shape
+        kk = min(self.topk, t)
+        if self.qsa_block_topk == 0 and kk >= t:
+            # 短序列不足 top-k 个：全部可见位置入选，跳过 q/k 投影、打分与 topk/scatter
+            k = self.k_proj(x) if return_k else None
+            if mask is None:
+                keep = torch.ones(b, self.n_heads, t, t, dtype=torch.bool, device=x.device)
+            else:
+                m = mask if mask.dim() == 4 else mask[:, None, None, :]
+                keep = m.bool().expand(b, self.n_heads, t, t)
+            if return_k:
+                return keep, k
+            return keep
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, t, self.head_dim)
         scores = torch.einsum("bhtd,bsd->bhts", q, k) / math.sqrt(self.head_dim)
@@ -479,13 +491,6 @@ class DSIndexer(nn.Module):
             scores = scores.masked_fill(~m.bool(), float("-inf"))
         if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
             keep = self._qsa_block_select(scores, m)
-            if return_k:
-                return keep, k
-            return keep
-        kk = min(self.topk, t)
-        if kk >= t:
-            # 短序列不足 top-k 个：全部可见位置入选，跳过 topk + scatter
-            keep = torch.ones_like(scores, dtype=torch.bool) if m is None else m.bool().expand_as(scores)
             if return_k:
                 return keep, k
             return keep
@@ -546,6 +551,20 @@ class MLAttention(nn.Module):
         self.k_norm = RMSNorm(cfg.head_dim, cfg.norm_eps) if cfg.qk_norm_per_head else None
         self.window = cfg.sliding_window if window is None else window
         self.use_sdpa = True                      # False 时走手写注意力（单测做等价对照）
+        # 窗口内可见位置数 <= window+1；若 indexer top-k 已覆盖全部可见位置，
+        # 索引器选择结果恒等于因果+窗口掩码，可直接跳过 q/score/topk（仍保留 idx_k 缓存）。
+        self.indexer_fast_ok = False
+        if self.indexer is not None and self.window > 0:
+            self.indexer_fast_ok = (
+                self.indexer.qsa_block_topk == 0 and self.indexer.topk >= self.window + 1
+            )
+            if self.indexer_fast_ok and cfg.index_reuse_enabled:
+                # 跨层共享索引器时，若 MLA 层窗口不一致，锚点掩码会参与其他层裁剪，不能省略。
+                mla_windows = [
+                    cfg.window_for_layer(i)
+                    for i, attn_type in enumerate(cfg.attn_types) if attn_type == "mla"
+                ]
+                self.indexer_fast_ok = all(w == self.window and w > 0 for w in mla_windows)
 
     def _attend_manual(self, q, k, v, keep):
         scores = torch.einsum("bhqd,bhkd->bhqk", q, k) / math.sqrt(self.head_dim)
@@ -559,22 +578,54 @@ class MLAttention(nn.Module):
             denom = denom + torch.exp(self.sink.view(1, -1, 1, 1) - m)
         return torch.einsum("bhqk,bhkd->bhqd", p, v) / denom
 
-    def _attend_sdpa(self, q, k, v, keep):
+    def _attend_sdpa(self, q, k, v, keep, sink_augmented: bool = False):
         # 把 attention sink 变成一个 value=0 的额外 key，分数由 additive mask 直接给 sink，
         # 这样 softmax 分母自然多出 exp(sink)，与手写实现数学等价。
+        # sink_augmented=True 时 k/v 已带缓冲区前置的 sink 槽，避免每步 cat 整段历史。
+        b, h, t, _ = q.shape
+        if self.sink is None:
+            keep_b = keep if keep.dtype == torch.bool else keep.bool()
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=keep_b, dropout_p=0.0, is_causal=False
+            )
+        if not sink_augmented:
+            k = torch.cat([k.new_zeros(b, h, 1, k.shape[-1]), k], dim=2)
+            v = torch.cat([v.new_zeros(b, h, 1, v.shape[-1]), v], dim=2)
+        k_len = k.shape[2]
+        bias_b = 1 if keep.shape[0] == 1 else b
+        bias = torch.zeros(bias_b, h, t, k_len, dtype=q.dtype, device=q.device)
+        bias[..., 1:].masked_fill_(~keep, float("-inf"))
+        bias[..., 0] = self.sink.to(q.dtype).view(1, h, 1)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
+
+    def _attend_windowed(self, q, k, v, position_offset: int):
+        """因果 + 滑窗掩码的分块 SDPA：每个 query 块只取可见 key 区间，数学等价。
+
+        当 window 远小于历史长度时，把 O(T^2) 的全尺寸掩码/注意力降为每块
+        O(block * (window + block))，解码单 token 时只读最后 window+1 个 key。
+        """
         b, h, t, _ = q.shape
         k_len = k.shape[2]
-        dv = v.shape[-1]
-        bias = torch.zeros(b, 1, t, k_len, dtype=q.dtype, device=q.device)
-        bias = bias.masked_fill(~keep, float("-inf"))
-        if self.sink is not None:
-            k = torch.cat([k, k.new_zeros(b, h, 1, k.shape[-1])], dim=2)
-            v = torch.cat([v, v.new_zeros(b, h, 1, dv)], dim=2)
-            sink_col = self.sink.to(q.dtype).view(1, h, 1, 1).expand(b, h, t, 1)
-            bias = torch.cat([bias.expand(b, h, t, k_len), sink_col], dim=-1)
-        else:
-            bias = bias.expand(b, h, t, k_len)
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
+        block = max(1, min(t, int(self.window)))
+        outs = []
+        for start in range(0, t, block):
+            end = min(start + block, t)
+            qs = position_offset + start
+            qe = position_offset + end
+            k0 = max(0, qs - self.window)
+            k1 = min(k_len, qe)
+            if k1 <= k0:
+                outs.append(q.new_zeros(b, h, end - start, v.shape[-1]))
+                continue
+            qb = q[:, :, start:end]
+            kb = k[:, :, k0:k1]
+            vb = v[:, :, k0:k1]
+            q_pos = torch.arange(qs, qe, device=q.device)
+            k_pos = torch.arange(k0, k1, device=q.device)
+            keep = k_pos[None, :] <= q_pos[:, None]
+            keep = keep & (k_pos[None, :] >= (q_pos[:, None] - self.window))
+            outs.append(self._attend_sdpa(qb, kb, vb, keep[None, None], sink_augmented=False))
+        return torch.cat(outs, dim=2) if outs else q.new_zeros(b, h, 0, v.shape[-1])
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
                 reuse_sparse: Optional[torch.Tensor] = None, **kwargs):
@@ -598,55 +649,81 @@ class MLAttention(nn.Module):
             k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
         # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
-        # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算
-        if past is not None and "k" in past:
-            k_all = _cache_append(past, "k", k, dim=2)
-            v_all = _cache_append(past, "v", v, dim=2)
+        # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算。
+        # sink 开启时在缓存缓冲区最前面预留 1 个零槽，SDPA 直接用聚合视图，避免每步复制。
+        has_cache = past is not None and "k" in past
+        lead = 1 if self.sink is not None else 0
+        if has_cache:
+            k_all = _cache_append(past, "k", k, dim=2, leading=lead)
+            v_all = _cache_append(past, "v", v, dim=2, leading=lead)
         else:
             k_all, v_all = k, v
         k_len = k_all.shape[2]
 
-        # 因果 + 滑窗 + DSA top-k（缓存模式下用绝对位置构造 mask）
-        q_pos = torch.arange(position_offset, position_offset + t, device=x.device)
-        k_pos = torch.arange(k_len, device=x.device)
-        keep = k_pos[None, :] <= q_pos[:, None]
-        if self.window > 0:
-            keep &= k_pos[None, :] >= (q_pos[:, None] - self.window)
-        keep = keep[None, None]
-        if mask is not None:
-            m = mask if mask.dim() == 4 else mask[:, None, None, :]
-            keep = keep & m.bool()
         self._last_reuse_mask = None
-        if self.indexer is not None:
-            if reuse_sparse is not None:
-                # GLM-5.4 IndexShare：后续层直接复用前一个完整 indexer 的 top-k 位置
-                keep = keep & reuse_sparse.bool()
-            elif past is not None and "k" in past:
+        # 纯因果+滑窗（无外部 mask、无跨层复用）且索引器 top-k 覆盖全部可见位置时：
+        # 索引器选择恒等于因果+窗口掩码，可直接跳过并走分块窗口 SDPA，不分配 T×T 全掩码。
+        window_only = (
+            self.use_sdpa and self.window > 0 and mask is None and reuse_sparse is None
+            and (self.indexer is None or self.indexer_fast_ok)
+        )
+        keep = None
+        if window_only:
+            if self.indexer is not None and past is not None:
                 idx_k_new = self.indexer.k_proj(x)
-                idx_k_all = _cache_append(past, "idx_k", idx_k_new, dim=1)
-                sparse = self.indexer.step_keep(x, idx_k_all, keep, position_offset)
-                reuse = sparse.any(dim=1, keepdim=True)
-                keep = keep & reuse
-                self._last_reuse_mask = reuse
-            elif t > 1:
-                # 索引器只在因果+滑窗允许的位置里选 top-k（与增量解码的 step_keep 同口径）
-                sparse, idx_k = self.indexer(x, keep, return_k=True)
-                # 索引器头数与查询头数解耦：取并集后广播到所有查询头
-                reuse = sparse.any(dim=1, keepdim=True)
-                keep = keep & reuse
-                self._last_reuse_mask = reuse
-                if past is not None:
-                    past["idx_k"] = idx_k
-            elif past is not None:
-                past["idx_k"] = self.indexer.k_proj(x)
-                # 首 token 只有 1 个可见位置，后续复用层直接沿用当前因果/窗口 mask
-                self._last_reuse_mask = keep
+                if has_cache:
+                    _cache_append(past, "idx_k", idx_k_new, dim=1)
+                else:
+                    past["idx_k"] = idx_k_new
+        else:
+            # 因果 + 滑窗 + DSA top-k（缓存模式下用绝对位置构造 mask）
+            q_pos = torch.arange(position_offset, position_offset + t, device=x.device)
+            k_pos = torch.arange(k_len, device=x.device)
+            keep = k_pos[None, :] <= q_pos[:, None]
+            if self.window > 0:
+                keep &= k_pos[None, :] >= (q_pos[:, None] - self.window)
+            keep = keep[None, None]
+            if mask is not None:
+                m = mask if mask.dim() == 4 else mask[:, None, None, :]
+                keep = keep & m.bool()
+            if self.indexer is not None:
+                if reuse_sparse is not None:
+                    # GLM-5.4 IndexShare：后续层直接复用前一个完整 indexer 的 top-k 位置
+                    keep = keep & reuse_sparse.bool()
+                elif has_cache:
+                    idx_k_new = self.indexer.k_proj(x)
+                    idx_k_all = _cache_append(past, "idx_k", idx_k_new, dim=1)
+                    sparse = self.indexer.step_keep(x, idx_k_all, keep, position_offset)
+                    reuse = sparse.any(dim=1, keepdim=True)
+                    keep = keep & reuse
+                    self._last_reuse_mask = reuse
+                elif t > 1:
+                    # 索引器只在因果+滑窗允许的位置里选 top-k（与增量解码的 step_keep 同口径）
+                    sparse, idx_k = self.indexer(x, keep, return_k=True)
+                    # 索引器头数与查询头数解耦：取并集后广播到所有查询头
+                    reuse = sparse.any(dim=1, keepdim=True)
+                    keep = keep & reuse
+                    self._last_reuse_mask = reuse
+                    if past is not None:
+                        past["idx_k"] = idx_k
+                elif past is not None:
+                    past["idx_k"] = self.indexer.k_proj(x)
+                    # 首 token 只有 1 个可见位置，后续复用层直接沿用当前因果/窗口 mask
+                    self._last_reuse_mask = keep
         if past is not None:
             past["k"] = k_all
             past["v"] = v_all
 
-        if self.use_sdpa:
-            out = self._attend_sdpa(q, k_all, v_all, keep)
+        if window_only:
+            out = self._attend_windowed(q, k_all, v_all, position_offset)
+        elif self.use_sdpa:
+            if (self.sink is not None and past is not None and "_k_aug" in past
+                    and past["_k_aug"].shape[2] == k_len + 1):
+                out = self._attend_sdpa(
+                    q, past["_k_aug"], past["_v_aug"], keep, sink_augmented=True
+                )
+            else:
+                out = self._attend_sdpa(q, k_all, v_all, keep, sink_augmented=False)
         else:
             out = self._attend_manual(q, k_all, v_all, keep)
 
@@ -730,8 +807,14 @@ def chunked_gated_delta_rule(
     return torch.cat(outs, dim=2), state
 
 
-def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256) -> torch.Tensor:
-    """为 KV cache 追加一段张量；容量不足时按 slack 预留缓冲，避免每步 torch.cat O(T^2) 拷贝。"""
+def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256,
+                  leading: int = 0) -> torch.Tensor:
+    """为 KV cache 追加一段张量；容量不足时按 slack 预留缓冲，避免每步 torch.cat O(T^2) 拷贝。
+
+    leading > 0 时在缓冲区最前面预留 ``leading`` 个零槽（例如 attention sink 的
+    value=0 key），``past[key]`` 仍只保存真实 token 的视图，聚合视图存到
+    ``past[f"_{key}_aug"]``，这样解码时无需每步重新 cat 整个历史。
+    """
     old = past.get(key)
     if old is None:
         past[key] = new
@@ -740,20 +823,49 @@ def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int 
     new_len = old_len + new.shape[dim]
     buf_key = f"_{key}_buf"
     buf = past.get(buf_key)
-    if buf is None or buf.shape[dim] < new_len:
+    if buf is None or buf.shape[dim] - leading < new_len:
         cap = new_len + max(0, int(slack))
         shape = list(new.shape)
-        shape[dim] = cap
+        shape[dim] = cap + leading
         with torch.no_grad():
             buf = new.new_empty(shape)
+            if leading:
+                buf.narrow(dim, 0, leading).zero_()
             if old_len:
-                buf.narrow(dim, 0, old_len).copy_(old.detach())
+                buf.narrow(dim, leading, old_len).copy_(old.detach())
         past[buf_key] = buf
     with torch.no_grad():
-        buf.narrow(dim, old_len, new.shape[dim]).copy_(new.detach())
-    view = buf.narrow(dim, 0, new_len)
+        buf.narrow(dim, leading + old_len, new.shape[dim]).copy_(new.detach())
+    view = buf.narrow(dim, leading, new_len)
     past[key] = view
+    if leading:
+        past[f"_{key}_aug"] = buf.narrow(dim, 0, leading + new_len)
     return view
+
+
+def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict]):
+    """depthwise 因果卷积公共路径：单 token 解码直接窗口点积，避免通用 conv1d 调度开销。"""
+    b, t, d = x.shape
+    ksz = conv.kernel_size[0]
+    tail_len = ksz - 1
+    x_ct = x.transpose(1, 2)
+    if past is not None and "conv_tail" in past:
+        xs = torch.cat([past["conv_tail"], x_ct], dim=-1)
+        if t == 1 and conv.groups == conv.in_channels and conv.weight.shape[1] == 1:
+            y = (xs * conv.weight.reshape(1, conv.out_channels, ksz)).sum(dim=-1, keepdim=True)
+            if conv.bias is not None:
+                y = y + conv.bias.view(1, -1, 1)
+        else:
+            y = F.conv1d(xs, conv.weight, conv.bias, groups=conv.groups)
+        past["conv_tail"] = xs[:, :, -tail_len:] if tail_len > 0 else xs[:, :, :0]
+        return F.silu(y).transpose(1, 2)
+    y = F.conv1d(
+        x_ct, conv.weight, conv.bias, stride=conv.stride, padding=conv.padding,
+        dilation=conv.dilation, groups=conv.groups,
+    )[:, :, :t]
+    if past is not None:
+        past["conv_tail"] = x_ct[:, :, -tail_len:] if tail_len > 0 else x_ct[:, :, :0]
+    return F.silu(y).transpose(1, 2)
 
 
 class GatedDeltaNet(nn.Module):
@@ -777,17 +889,7 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
-        ksz = self.conv.kernel_size[0]
-        if past is not None and "conv_tail" in past:
-            # 增量解码：拼接历史原始输入后做无 padding 卷积，等价于全序列因果卷积
-            xs_cat = torch.cat([past["conv_tail"], x.transpose(1, 2)], dim=-1)
-            conv_out = F.conv1d(xs_cat, self.conv.weight, self.conv.bias, groups=self.conv.groups)
-            xc = F.silu(conv_out).transpose(1, 2)
-            past["conv_tail"] = xs_cat[:, :, -(ksz - 1):]
-        else:
-            xc = F.silu(self.conv(x.transpose(1, 2))[:, :, :t]).transpose(1, 2)
-            if past is not None:
-                past["conv_tail"] = x.transpose(1, 2)[:, :, -(ksz - 1):]
+        xc = _depthwise_causal_conv(self.conv, x, past)
         q = F.normalize(self.q_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
         k = F.normalize(self.k_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
         v = self.v_proj(xc).view(b, t, self.h, self.dv).transpose(1, 2)
@@ -809,9 +911,9 @@ class GatedDeltaNet(nn.Module):
             kt, vt = k[:, :, 0], v[:, :, 0]
             a = alpha[:, :, 0].unsqueeze(-1).unsqueeze(-1)
             be = beta[:, :, 0].unsqueeze(-1).unsqueeze(-1)
-            kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
             kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
-            state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
+            resid = vt - kS
+            state = a * state + be * kt.unsqueeze(-1) * resid.unsqueeze(-2)
             out = torch.matmul(q[:, :, 0].unsqueeze(-2), state).squeeze(-2).unsqueeze(2)
         else:
             out, state = chunked_gated_delta_rule(q, k, v, beta, alpha, state=state)
@@ -849,16 +951,7 @@ class GatedDeltaProduct(nn.Module):
 
     def forward(self, x, past=None, **kwargs):
         b, t, _ = x.shape
-        ksz = self.conv.kernel_size[0]
-        if past is not None and "conv_tail" in past:
-            xs_cat = torch.cat([past["conv_tail"], x.transpose(1, 2)], dim=-1)
-            conv_out = F.conv1d(xs_cat, self.conv.weight, self.conv.bias, groups=self.conv.groups)
-            xc = F.silu(conv_out).transpose(1, 2)
-            past["conv_tail"] = xs_cat[:, :, -(ksz - 1):]
-        else:
-            xc = F.silu(self.conv(x.transpose(1, 2))[:, :, :t]).transpose(1, 2)
-            if past is not None:
-                past["conv_tail"] = x.transpose(1, 2)[:, :, -(ksz - 1):]
+        xc = _depthwise_causal_conv(self.conv, x, past)
         q = F.normalize(self.q_proj(xc).view(b, t, self.h, self.dk), dim=-1).transpose(1, 2)
         k = F.normalize(self.k_proj(xc).view(b, t, self.steps, self.h, self.dk), dim=-1)
         k = k.permute(2, 0, 3, 1, 4)                   # [S,B,H,T,dk]
@@ -874,9 +967,9 @@ class GatedDeltaProduct(nn.Module):
                 kt, vt = k[s, :, :, i], v[s, :, :, i]
                 a = alpha[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
                 be = beta[s, :, :, i].unsqueeze(-1).unsqueeze(-1)
-                kv = kt.unsqueeze(-1) * vt.unsqueeze(-2)
                 kS = torch.matmul(kt.unsqueeze(-2), state).squeeze(-2)
-                state = a * state + be * (kv - kt.unsqueeze(-1) * kS.unsqueeze(-2))
+                resid = vt - kS
+                state = a * state + be * kt.unsqueeze(-1) * resid.unsqueeze(-2)
             outs.append(torch.matmul(q[:, :, i].unsqueeze(-2), state).squeeze(-2))
         if past is not None:
             past["state"] = state
@@ -920,17 +1013,7 @@ class Mamba2Block(nn.Module):
         xs, z, Bc, Cc, dt = torch.split(
             proj, [self.d_inner, self.d_inner, self.h, self.h, self.h], dim=-1
         )
-        ksz = self.conv.kernel_size[0]
-        if past is not None and "conv_tail" in past:
-            xs_cat = torch.cat([past["conv_tail"], xs.transpose(1, 2)], dim=-1)
-            conv_out = F.conv1d(xs_cat, self.conv.weight, self.conv.bias, groups=self.conv.groups)
-            xc = F.silu(conv_out).transpose(1, 2)
-            past["conv_tail"] = xs_cat[:, :, -(ksz - 1):]
-        else:
-            xc = F.silu(self.conv(xs.transpose(1, 2))[:, :, :t]).transpose(1, 2)
-            if past is not None:
-                past["conv_tail"] = xs.transpose(1, 2)[:, :, -(ksz - 1):]
-        xc = xc.view(b, t, self.h, self.p)
+        xc = _depthwise_causal_conv(self.conv, xs, past).view(b, t, self.h, self.p)
         dt = F.softplus(dt + self.dt_bias)
         A = -torch.exp(self.A_log)
 
@@ -1011,10 +1094,10 @@ class MoE(nn.Module):
         与逐专家 mask 的参考实现数学等价；GPU 上可把本方法体替换为 DeepGEMM / Triton
         的 grouped GEMM（输入仍是排序后的 token 分组），接口保持不变。
         """
-        flat_tok = torch.arange(n_tok, device=z.device).repeat_interleave(self.k)
         order = torch.argsort(flat_idx)
         sorted_e = flat_idx[order]
-        sorted_tok = flat_tok[order]
+        # flat_idx 按 token 主序展开，排序后位置 p 对应的原 token 为 p // k
+        sorted_tok = torch.div(order, self.k, rounding_mode="floor")
         sorted_w = flat_w[order]
         uniq, counts = torch.unique_consecutive(sorted_e, return_counts=True)
         out = torch.zeros_like(z)
@@ -1049,9 +1132,10 @@ class Engram(nn.Module):
         h = ids
         T = ids.shape[1]
         for i in range(1, self.ngram):
-            prev = torch.zeros_like(ids)
             if T > i:
-                prev[:, i:] = ids[:, : T - i]
+                prev = F.pad(ids[:, : T - i], (i, 0))
+            else:
+                prev = torch.zeros_like(ids)
             h = (h * 1_000_003 + prev) % self.vocab
         return h
 
@@ -1091,10 +1175,12 @@ class PerLayerEmbedding(nn.Module):
 
     def _hash(self, ids: torch.Tensor, order: int) -> torch.Tensor:
         h = ids
+        T = ids.shape[1]
         for i in range(1, order):
-            prev = torch.zeros_like(ids)
-            if ids.shape[1] > i:
-                prev[:, i:] = ids[:, : ids.shape[1] - i]
+            if T > i:
+                prev = F.pad(ids[:, : T - i], (i, 0))
+            else:
+                prev = torch.zeros_like(ids)
             h = (h * 1_000_003 + prev) % self.vocab
         return h
 
@@ -1102,11 +1188,12 @@ class PerLayerEmbedding(nn.Module):
         b, t = input_ids.shape
         h2 = self._hash(input_ids, 2)
         h3 = self._hash(input_ids, 3)
-        heads = []
-        for j in range(self.heads):
-            base = h2 if j < self.half else h3
-            heads.append((base + j * 1009) % self.vocab)
-        idx = torch.stack(heads, dim=-1)                 # [B,T,H]
+        offsets = torch.arange(self.heads, device=input_ids.device) * 1009
+        base = torch.cat([
+            h2.unsqueeze(-1).expand(b, t, self.half),
+            h3.unsqueeze(-1).expand(b, t, self.heads - self.half),
+        ], dim=-1)
+        idx = (base + offsets) % self.vocab             # [B,T,H]
         e = self.table(idx).reshape(b, t, -1)
         y = self.proj(e)
         y = y * torch.sigmoid(self.gate(x))
@@ -1211,8 +1298,8 @@ class ViTBlock(nn.Module):
         h = self.norm1(x)
         qkv = self.qkv(h).view(b, n, 3, self.h, self.d).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.d)
-        x = x + self.proj((attn.softmax(-1) @ v).transpose(1, 2).reshape(b, n, -1))
+        attn_out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        x = x + self.proj(attn_out.transpose(1, 2).reshape(b, n, -1))
         return x + self.mlp(self.norm2(x))
 
 
