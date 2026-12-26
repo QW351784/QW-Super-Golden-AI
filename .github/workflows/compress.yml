@@ -23,12 +23,6 @@ jobs:
           cmake --build /tmp/paq8px/build -j2 >/dev/null
           /tmp/paq8px/build/paq8px 2>&1 | head -2
 
-      - name: Build cmix
-        run: |
-          git clone -q --depth 1 https://github.com/byronknoll/cmix.git /tmp/cmix
-          cd /tmp/cmix && make CXX=g++ -j2 >/dev/null 2>&1 || true
-          test -x /tmp/cmix/cmix && echo cmix_built || echo cmix_build_failed
-
       - name: Stage and tar
         run: |
           python3 .github/scripts/stage.py
@@ -42,21 +36,10 @@ jobs:
           done
           ls -l out
 
-      - name: Run cmix single core
-        run: |
-          if [ -x /tmp/cmix/cmix ]; then
-            for n in full distill; do
-              /usr/bin/time -f "cmix_${n} rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -n out/$n.tar out/$n.tar.cmix || true
-            done
-          fi
-          ls -l out
-
       - uses: actions/upload-artifact@v4
         with:
           name: compress-results
           path: |
             out/full.tar.paq8px
             out/distill.tar.paq8px
-            out/full.tar.cmix
-            out/distill.tar.cmix
           if-no-files-found: warn
