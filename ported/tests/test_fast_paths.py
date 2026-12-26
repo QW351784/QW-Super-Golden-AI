@@ -105,6 +105,55 @@ class TestFastPaths(unittest.TestCase):
         self.assertEqual(layer_cache["k"].shape[2], 6)
         self.assertEqual(layer_cache["idx_k"].shape[1], 6)
 
+    def test_windowed_kv_cache_bounded_matches_full_path(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.sliding_window = 16
+        cfg.swa_window = 16
+        cfg.index_topk = 64
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 300))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+
+            # 直接长 prefill 后解码：缓存应被裁剪到有界窗口，且结果与全量一致
+            cache = KVCache(len(cfg.execution_schedule()))
+            chunks = [model(input_ids=ids[:, :280], past_key_values=cache)["logits"]]
+            layer_cache = cache.layers[3]
+            self.assertEqual(layer_cache["k"].shape[2], 16)
+            self.assertEqual(layer_cache["idx_k"].shape[1], 16)
+            self.assertEqual(
+                layer_cache["k"].untyped_storage().data_ptr(),
+                layer_cache["_k_buf"].untyped_storage().data_ptr(),
+            )
+            # 缓冲区容量也保持有界（window + slack + sink 槽），而非历史全量
+            self.assertLessEqual(layer_cache["_k_buf"].shape[2], 16 + 256 + 1)
+            for i in range(280, 300):
+                chunks.append(model(input_ids=ids[:, i:i + 1], past_key_values=cache)["logits"])
+            cached = torch.cat(chunks, dim=1)
+            self.assertLess((full - cached).abs().max().item(), 1e-4)
+
+            # 分块 prefill 再解码：第二次 append 会先扩容再裁剪，结果同样一致
+            cache2 = KVCache(len(cfg.execution_schedule()))
+            parts = [
+                model(input_ids=ids[:, :150], past_key_values=cache2)["logits"],
+                model(input_ids=ids[:, 150:280], past_key_values=cache2)["logits"],
+            ]
+            self.assertEqual(cache2.layers[3]["k"].shape[2], 16)
+            for i in range(280, 300):
+                parts.append(model(input_ids=ids[:, i:i + 1], past_key_values=cache2)["logits"])
+            cached2 = torch.cat(parts, dim=1)
+            self.assertLess((full - cached2).abs().max().item(), 1e-4)
+
+            # 单步解码跨越裁剪阈值（window16 + slack256）：缓存到达上限后裁剪并继续解码
+            cache3 = KVCache(len(cfg.execution_schedule()))
+            parts3 = [model(input_ids=ids[:, :20], past_key_values=cache3)["logits"]]
+            for i in range(20, 300):
+                parts3.append(model(input_ids=ids[:, i:i + 1], past_key_values=cache3)["logits"])
+            cached3 = torch.cat(parts3, dim=1)
+            self.assertLess((full - cached3).abs().max().item(), 1e-4)
+            self.assertLessEqual(cache3.layers[3]["k"].shape[2], 16 + 256)
+
     def test_mamba2_chunked_scan_matches_loop(self):
         cfg = tiny_cfg()
         blk = Mamba2Block(cfg).eval()
