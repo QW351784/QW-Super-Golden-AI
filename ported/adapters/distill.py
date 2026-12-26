@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from .losses import distillation_loss
+from .optim import group_clip_grad_norm_
 from .trainer import TrainConfig, Trainer
 
 
@@ -93,7 +94,10 @@ class Distiller(Trainer):
             kd_sum += float(kd.detach())
             ce_sum += float(ce.detach())
         if self.cfg.clip_grad and self.cfg.clip_grad > 0:
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.clip_grad)
+            if getattr(self.cfg, "group_clip", False):
+                group_clip_grad_norm_(self.model, max_norm=self.cfg.clip_grad, use_fp64=True)
+            else:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.clip_grad)
         self.optimizer.step()
         self.scheduler.step(self.global_step)
         lr = self.scheduler.get_last_lr()[0]

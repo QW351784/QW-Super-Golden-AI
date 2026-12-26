@@ -40,7 +40,8 @@ python3 distill_qw.py --teacher-config config.json \
   --checkpoint-dir ckpt_distill --checkpoint-every 500 --force
 ```
 
-日志 CSV 字段：`step,loss,kd,ce,lr`。单测覆盖：教师参数不变、无梯度；学生参数被更新；loss/kd 有限。
+日志 CSV 字段：`step,loss,kd,ce,lr`。加 `--group-clip` 可启用 GroupClip（词嵌入与主干预解耦裁剪，防近零嵌入梯度溢出）。
+单测覆盖：教师参数不变、无梯度；学生参数被更新；loss/kd 有限。
 
 ## 4. 配方与测试
 

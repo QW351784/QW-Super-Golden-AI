@@ -16,7 +16,7 @@ from typing import Optional
 import torch
 
 from .checkpoint import CheckpointManager
-from .optim import create_optimizer
+from .optim import create_optimizer, group_clip_grad_norm_
 from .scheduler import WSDScheduler
 
 
@@ -30,6 +30,8 @@ class TrainConfig:
     min_lr_ratio: float = 0.1
     grad_accum: int = 1
     clip_grad: float = 1.0
+    # GroupClip（arXiv:2611.04449）：词嵌入与主干预解耦裁剪，防近零嵌入梯度溢出
+    group_clip: bool = False
     log_every: int = 1
     checkpoint_dir: Optional[str] = None
     checkpoint_every: int = 0
@@ -104,7 +106,10 @@ class Trainer:
             (loss / self.cfg.grad_accum).backward()
             loss_sum += float(loss.detach())
         if self.cfg.clip_grad and self.cfg.clip_grad > 0:
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.clip_grad)
+            if getattr(self.cfg, "group_clip", False):
+                group_clip_grad_norm_(self.model, max_norm=self.cfg.clip_grad, use_fp64=True)
+            else:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.clip_grad)
         self.optimizer.step()
         self.scheduler.step(self.global_step)
         lr = self.scheduler.get_last_lr()[0]

@@ -49,6 +49,18 @@ def olmicro_attn_types(n: int, local_every: int = 5) -> List[str]:
     return ["mla" if (i + 1) % local_every == 0 else "delta" for i in range(n)]
 
 
+def ling33_attn_types(n: int = 72, kda_layers: int = 7, csa_layers: int = 1) -> List[str]:
+    """inclusionAI Ling-3.3-flash 式 7:1 KDA:CSA 混合（72 层 = 63 delta + 9 mla）。
+
+    QW 用已有的 GatedDeltaNet（delta）对应 KDA，用 MLA+DSIndexer（mla）对应 CSA；
+    索引压缩比 4 / top-k 2048 通过 qsa_block_size/qsa_block_topk 配置。
+    """
+    period = int(kda_layers) + int(csa_layers)
+    if period <= 0:
+        raise ValueError("kda_layers + csa_layers must be > 0")
+    return ["mla" if (i + 1) % period == 0 else "delta" for i in range(n)]
+
+
 @dataclass
 class VisionConfig:
     hidden_size: int = 1280
@@ -110,6 +122,10 @@ class FusionConfig:
     ple_layers: List[int] = field(default_factory=list)
     # Inkling 2 Mini / GLM-5.4：循环 pass 之间加门控消息（默认关闭，不改变标准 Loop 参数量）
     loop_message_gate: bool = False
+    # GLM-5.4：第二遍循环复用第一遍的稀疏 top-k（零额外 indexer 计算）；默认关闭
+    loop_reuse_index: bool = False
+    # GLM-5.4 Gated Progressive Updates：y = prev + gate*(y - prev)，默认关闭
+    loop_progressive_gate: bool = False
     # GateFloor / GroupClip 配套：SiLU(z)+δ，避免门控混合模型嵌入近零时梯度爆炸
     gate_floor: float = 0.0
     # NoPE（Kimi Gated MLA / Olmicro）：关闭 RoPE 旋转，保留内容注意力
@@ -360,8 +376,8 @@ class DSIndexer(nn.Module):
         self.qsa_block_size = int(cfg.qsa_block_size)
         self.qsa_block_topk = int(cfg.qsa_block_topk)
 
-    def _qsa_block_select(self, scores: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        """QSA 块级稀疏选择：scores [B,H,T,S]，keep [B,1/ H,T,S]。"""
+    def _qsa_block_select(self, scores: torch.Tensor, keep: Optional[torch.Tensor]) -> torch.Tensor:
+        """QSA 块级稀疏选择：scores [B,H,T,S]，keep [B,1/ H,T,S] 或 None（无 mask 快速路径）。"""
         b, h, t, total = scores.shape
         bs = self.qsa_block_size
         pad = (bs - total % bs) % bs
@@ -374,7 +390,7 @@ class DSIndexer(nn.Module):
         block_keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, bidx, True)
         block_keep = block_keep & torch.isfinite(block_scores)
         selected = block_keep.unsqueeze(-1).expand(b, h, t, nb, bs).reshape(b, h, t, nb * bs)[..., :total]
-        return selected & keep.bool()
+        return selected if keep is None else (selected & keep.bool())
 
     def forward(self, x, mask=None, return_k=False):
         b, t, _ = x.shape
@@ -386,7 +402,7 @@ class DSIndexer(nn.Module):
             m = mask if mask.dim() == 4 else mask[:, None, None, :]
             scores = scores.masked_fill(~m.bool(), float("-inf"))
         if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
-            keep = self._qsa_block_select(scores, m if m is not None else torch.ones_like(scores, dtype=torch.bool))
+            keep = self._qsa_block_select(scores, m)
             if return_k:
                 return keep, k
             return keep
@@ -1062,6 +1078,11 @@ class FusionModel(nn.Module):
             nn.Linear(cfg.hidden_size, 1, bias=False)
             for _ in range(cfg.num_hidden_layers)
         ]) if cfg.loop_message_gate else None
+        # GLM-5.4 Gated Progressive Updates：重复 pass 用 per-token 门控混合新旧输出
+        self.loop_update_gates = nn.ModuleList([
+            nn.Linear(cfg.hidden_size, 1, bias=False)
+            for _ in range(cfg.num_hidden_layers)
+        ]) if cfg.loop_progressive_gate else None
         self.norm = RMSNorm(cfg.hidden_size, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
@@ -1130,6 +1151,7 @@ class FusionModel(nn.Module):
         schedule = self.cfg.execution_schedule()
         streams = self.streams.init(x)
         loop_prev = {}
+        loop_reuse_cache = {}
         mla_seen = 0
         last_reuse = None
         for exec_idx, layer_idx in enumerate(schedule):
@@ -1142,6 +1164,10 @@ class FusionModel(nn.Module):
                 if not is_shared_anchor and last_reuse is not None:
                     reuse_sparse = last_reuse
                 mla_seen += 1
+            # GLM-5.4：循环第二遍复用第一遍的稀疏 top-k，不再重复跑 indexer
+            if (self.cfg.loop_reuse_index and layer.attn_type == "mla"
+                    and layer_idx in loop_reuse_cache):
+                reuse_sparse = loop_reuse_cache[layer_idx]
             x_in = self.streams.read(streams, layer_idx)
             if self.loop_gates is not None and layer_idx in loop_prev:
                 # 门控消息 m = sigmoid(g·h_prev) * h_prev，只在同一层重复执行时消费
@@ -1150,11 +1176,21 @@ class FusionModel(nn.Module):
             y = layer(x_in, cos=cos, sin=sin, mask=attention_mask, input_ids=input_ids,
                       past=layer_past, past_ids=past_ids, position_offset=seen,
                       reuse_sparse=reuse_sparse)
-            if self.loop_gates is not None:
+            if self.loop_update_gates is not None and layer_idx in loop_prev:
+                # Gated Progressive Updates：y = prev + g*(y - prev)
+                prev = loop_prev[layer_idx]
+                g = torch.sigmoid(self.loop_update_gates[layer_idx](prev))
+                y = prev + g * (y - prev)
+            if self.loop_gates is not None or self.loop_update_gates is not None:
                 loop_prev[layer_idx] = y
             streams = self.streams.write(streams, layer_idx, y)
             if is_shared_anchor:
                 last_reuse = getattr(layer.attn, "_last_reuse_mask", None)
+            if (self.cfg.loop_reuse_index and layer.attn_type == "mla"
+                    and layer_idx not in loop_reuse_cache):
+                mask = getattr(layer.attn, "_last_reuse_mask", None)
+                if mask is not None:
+                    loop_reuse_cache[layer_idx] = mask
         x = self.streams.merge(streams)
 
         if cache is not None:

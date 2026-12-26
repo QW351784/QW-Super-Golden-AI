@@ -1,4 +1,4 @@
-# 加速清单（2026-12-26 更新：已补 Qwen4 QSA/PLE/四残差流、GateFloor、NoPE、Inkling loop gate、RLM/Hydra 适配器）
+# 加速清单（2026-12-26 R2 更新：Ling-3.3-flash 7:1+DSpark、GLM-5.4 循环索引复用/渐进门控、GroupClip、QSA 快速路径）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
@@ -19,6 +19,12 @@
 | 循环 pass 门控消息 | Inkling 2 Mini Base、GLM-5.4 | 同层重复执行时把上一遍输出按 sigmoid 门控送回 | 提升循环深度利用率，不增加存储层 | `loop_message_gate` 已接 FusionModel 调度，默认关闭不增参数 |
 | 递归上下文压缩 + 持久 kernel | INTELLECT-4 | 长上下文压成 summary 块保留父链；持久命名空间；子 Agent 递归 | 长任务不爆上下文、工具状态跨轮保留 | `ported/adapters/recursive_agent.py` 参考实现，默认不执行外部代码 |
 | 多 Peer 共享消息板 | Hydra 1 Flash | 共享板追加消息、按作者/标签检索、轮次投票聚合 | 多智能体共享证据、减少重复研究 | `ported/adapters/multi_agent.py` 参考实现（同步确定性版） |
+| Ling 7:1 KDA/CSA 混合 | Ling-3.3-flash（MIT） | 72 层 = 63 KDA + 9 CSA；512 专家 top-8+1；索引压缩比 4/top-k 2048 | 长上下文线性注意力为主，仅 9 层保留精细检索 | `ling33_attn_types` + `recipes/ling33_merge.json`；不改默认配置 |
+| DSpark 多层隐状态草稿 | Ling-3.3-flash DSpark | 读最后 3 个 CSA 层隐状态，一次并行提 5 token 再验证 | 草稿一次出多 token，无草稿 KV | `DSparkMultiLayerDrafter` 已实现，`extra_kv_cache_bytes()==0` |
+| 循环第二遍复用稀疏索引 | GLM-5.4 | pass 2 复用 pass 1 的 top-k，不再重跑 indexer | 省一次完整稀疏索引计算 | `loop_reuse_index=True` 已实现；单测调用 5→3 |
+| Gated Progressive Updates | GLM-5.4 | 重复 pass 输出按 `y=prev+g*(y-prev)` 混合 | 防止循环激活值越跑越大 | `loop_progressive_gate=True` 已实现，默认关闭 |
+| GroupClip 解耦梯度裁剪 | arXiv:2611.04449 | 词嵌入与主干预分别裁剪；FP64 或 copy-free 重缩放 | 近零嵌入行 1e19 梯度不再把主干更新压没 | `group_clip_grad_norm_` + `--group-clip` 已接入 Trainer/Distiller |
+| QSA 无 mask 快速路径 | Qwen4 细节 / QW | 无 mask 时跳过全尺寸 bool 张量分配 | 省一次 [B,H,T,S] 布尔分配 | `DSIndexer._qsa_block_select(keep=None)` 已优化 |
 | Loop Transformer | GLM-5.4 | 78 层存储、中段 28 层执行两遍，共 106 层计算；不增加参数量 | 同参数量下提升循环深度/长链推理；代价是每 token 多约 1/3 层计算 | 已实现 `loop_start_layer/loop_end_layer/loop_passes` + `execution_schedule()`，含 KV cache 槽位；单测参数数不变、前向可用 |
 | DFly2 / DFly2.1 零 KV 草稿 | Hy4.1 flash、Tencent AngelSpec（Apache-2.0） | 5 层 0.85B 草稿器；每层复用目标模型对应稀疏注意力层的 KV 与 indexer top-k（最多约 2K keys）；不建草稿 KV | 草稿器零额外 KV 内存；每个草稿 token 注意力成本与上下文长度无关；官方口径相对 DSpark Agentic 接收长度 +10.4%、最高单项 4.2×（H20 高并发 64K SWE 吞吐 +81%） | 参考实现 `DFly2DraftLayer` / `DFly2Drafter` 已加到 `ported/adapters/speculative.py`；`extra_kv_cache_bytes()==0`，单测验证 |
 | 1:3 稀疏/SWA 交替 | Hy4.1 flash、Muse Glimmer 1.5（3 局部 SWA : 1 全局） | Hy4.1：12 层 IndexPool 稀疏 + 30 层 SWA（512 窗口）；Glimmer：52 层里 39 层 SWA（2,048 窗口）+ 13 层全局 | 多数层只算局部窗口，少数层做稀疏/全局检索；30B dense 可把 1M 上下文装进 32GB 消费卡 | 已实现 `attn_type="swa"`（无 indexer）+ `swa_window` + `layer_windows` 逐层窗口；可与 `mla` 稀疏层混排；MTP layer0 为 swa/mla 的 RoPE 问题已修 |

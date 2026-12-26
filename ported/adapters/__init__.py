@@ -1,5 +1,5 @@
 from .scheduler import WSDScheduler
-from .optim import build_param_groups, create_optimizer
+from .optim import build_param_groups, create_optimizer, group_clip_grad_norm_, split_embedding_params
 from .checkpoint import save_checkpoint, load_checkpoint, CheckpointManager
 from .data import SyntheticTokenDataset, PackedTokenDataset, make_dataloader
 from .losses import (
@@ -24,6 +24,7 @@ from .speculative import (
     BlockDraftHead,
     AcceptanceTracker,
     DSparkConfidenceHead,
+    DSparkMultiLayerDrafter,
     DSparkMarkovHead,
     DFly2DraftLayer,
     DFly2Drafter,
@@ -40,6 +41,8 @@ __all__ = [
     "WSDScheduler",
     "build_param_groups",
     "create_optimizer",
+    "group_clip_grad_norm_",
+    "split_embedding_params",
     "save_checkpoint",
     "load_checkpoint",
     "CheckpointManager",
@@ -68,6 +71,7 @@ __all__ = [
     "BlockDraftHead",
     "AcceptanceTracker",
     "DSparkConfidenceHead",
+    "DSparkMultiLayerDrafter",
     "DSparkMarkovHead",
     "DFly2DraftLayer",
     "DFly2Drafter",

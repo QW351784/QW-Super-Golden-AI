@@ -46,6 +46,7 @@ def parse_args():
     p.add_argument("--stable", type=int, default=0)
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--clip-grad", type=float, default=1.0)
+    p.add_argument("--group-clip", action="store_true", help="启用 GroupClip：词嵌入/主干解耦裁剪，防近零嵌入梯度溢出")
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--multimodal", action="store_true")
@@ -99,6 +100,7 @@ def main():
         total_steps=args.steps,
         grad_accum=args.grad_accum,
         clip_grad=args.clip_grad,
+        group_clip=args.group_clip,
         log_every=max(1, args.steps // 10),
         checkpoint_dir=args.checkpoint_dir,
         checkpoint_every=args.checkpoint_every,

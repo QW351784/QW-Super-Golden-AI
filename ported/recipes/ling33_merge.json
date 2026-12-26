@@ -1,0 +1,42 @@
+{
+  "updated": "2026-12-26",
+  "model": "Ling-3.3-flash (inclusionAI / Ant Group)",
+  "license": "MIT",
+  "release": "2026-12-24",
+  "params": "564.47B total / 25B active per token",
+  "architecture": {
+    "type": "hybrid-linear MoE",
+    "num_hidden_layers": 72,
+    "attn_types_helper": "ling33_attn_types(72) -> 63 delta (KDA) + 9 mla (CSA)",
+    "kda_layers": 63,
+    "csa_layers": 9,
+    "dense_layers": 4,
+    "hidden_size": 4096,
+    "vocab_size": 157184,
+    "num_attention_heads": 64,
+    "routed_experts": 512,
+    "shared_experts": 1,
+    "experts_per_tok": 8,
+    "moe_intermediate_size": 1280,
+    "indexer_compression_ratio": 4,
+    "indexer_topk": 2048,
+    "indexer_heads": 32,
+    "qw_mapping": {
+      "kda": "GatedDeltaNet (attn_type=delta)",
+      "csa": "MLAttention + DSIndexer (attn_type=mla, qsa_block_size=4, qsa_block_topk=2048)",
+      "note": "只做机制映射，不修改默认 10T 与锁定 4060 配置；DSIndexer top-k 单位与 Ling 压缩块口径不同，复现时按实际 token 预算调整。"
+    }
+  },
+  "dspark_draft": {
+    "adapter": "ported/adapters/speculative.py::DSparkMultiLayerDrafter",
+    "context_layers": 3,
+    "block_size": 5,
+    "note": "读取主模型最后 3 个 CSA 层隐状态，并行提出最多 5 个 token，主模型验证；无草稿 KV cache。"
+  },
+  "context_window": 1048576,
+  "modalities": ["text", "image", "video"],
+  "notes": [
+    "MIT 许可；权重体积约 567GB，不适合 4060，只吸收架构/草稿机制。",
+    "官方基准为发布方自报（AA Intelligence Index 41 等），未在本仓库独立复现。"
+  ]
+}

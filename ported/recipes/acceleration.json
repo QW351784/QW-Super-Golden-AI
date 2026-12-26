@@ -410,6 +410,98 @@
       ],
       "qw_status": "recipe_only",
       "note": "52 层 = 23 Mamba + 23 MoE + 6 attention、128 专家 top-6；见 recipes/more_open_models_2026-12-26.json"
+    },
+    {
+      "name": "ling33_7to1_kda_csa_mix",
+      "layer": "architecture",
+      "source": [
+        "Ling-3.3-flash（inclusionAI，MIT）"
+      ],
+      "qw_status": "helper_added",
+      "note": "ling33_attn_types：72 层 = 63 KDA(delta) + 9 CSA(mla) 7:1；配方见 recipes/ling33_merge.json"
+    },
+    {
+      "name": "dspark_multilayer_drafter",
+      "layer": "speculative",
+      "source": [
+        "Ling-3.3-flash DSpark 草稿",
+        "DeepSeek-V4.1-Flash-1214 DSpark 组件"
+      ],
+      "qw_status": "reference_implemented",
+      "note": "DSparkMultiLayerDrafter 读最后 3 个 CSA 层隐状态，并行提 5 token，无草稿 KV cache"
+    },
+    {
+      "name": "glm54_loop_reuse_index",
+      "layer": "architecture",
+      "source": [
+        "GLM-5.4"
+      ],
+      "qw_status": "implemented",
+      "note": "loop_reuse_index：循环第二遍复用第一遍稀疏 top-k，单测 indexer 调用 5→3"
+    },
+    {
+      "name": "glm54_gated_progressive_updates",
+      "layer": "architecture",
+      "source": [
+        "GLM-5.4"
+      ],
+      "qw_status": "implemented",
+      "note": "loop_progressive_gate：y=prev+sigmoid(g*prev)*(y-prev)；默认关闭"
+    },
+    {
+      "name": "group_clip",
+      "layer": "training_stability",
+      "source": [
+        "GroupClip（arXiv:2611.04449）"
+      ],
+      "qw_status": "implemented",
+      "note": "group_clip_grad_norm_ 词嵌入/主干预解耦裁剪，FP64 或 copy-free 变体；Trainer/Distiller/CLI --group-clip"
+    },
+    {
+      "name": "qsa_no_mask_fast_path",
+      "layer": "kernel",
+      "source": [
+        "Qwen4-35B-A3B 细节",
+        "QW local tooling"
+      ],
+      "qw_status": "implemented",
+      "note": "DSIndexer._qsa_block_select(keep=None) 省去全尺寸 bool mask 分配"
+    },
+    {
+      "name": "zen7_loop_lora_ple_overlay",
+      "layer": "adapter",
+      "source": [
+        "Zen 7（Hanzo AI / Zoo Labs）"
+      ],
+      "qw_status": "documented_only",
+      "note": "Loop-LoRA 适配器与 863-repo PLE overlay；公开细节不足，只记录"
+    },
+    {
+      "name": "theta_weight_codec",
+      "layer": "research",
+      "source": [
+        "Theta 3B（Weight Space Labs）"
+      ],
+      "qw_status": "documented_only",
+      "note": "权重空间编码/解码器，LLM 未验证，暂不移植"
+    },
+    {
+      "name": "molmo3_pointing_head",
+      "layer": "multimodal",
+      "source": [
+        "Molmo 3（Ai2）"
+      ],
+      "qw_status": "documented_only",
+      "note": "3D 几何/point token 头需专门数据与视觉塔，暂不并入"
+    },
+    {
+      "name": "tucano3_portuguese_recipe",
+      "layer": "data",
+      "source": [
+        "Tucano 3"
+      ],
+      "qw_status": "documented_only",
+      "note": "葡萄牙语适配数据配方，不是新架构"
     }
   ]
 }

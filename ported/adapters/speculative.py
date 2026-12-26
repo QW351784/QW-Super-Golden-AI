@@ -383,3 +383,50 @@ class DFly2Drafter(nn.Module):
         for layer, (k, v), keep in zip(self.layers, target_kv, keeps):
             x = layer(x, k, v, keep)
         return self.lm_head(self.norm(x))
+
+
+class DSparkMultiLayerDrafter(nn.Module):
+    """inclusionAI Ling-3.3-flash 式 DSpark 草稿器（MIT）。
+
+    Ling-3.3-flash 的 DSpark 草稿模型读取主模型最后 3 个 CSA 层的隐状态，
+    一次并行提出最多 5 个 token 再由主模型验证。本类仅保留可离线单测的前向骨架：
+    - ``hidden_states``：最后 context_layers 层各自最后的隐状态，每项 [B, H]；
+    - ``draft_ids``：``build_dspark_draft_ids(anchor_ids, block_size=5)`` 的布局 [B, K]；
+    - 输出 logits [B, K, V] 与每个位置的置信度 [B, K]。
+    不复制任何上游权重，也不含草稿 KV cache。
+    """
+
+    uses_own_kv_cache = False
+
+    def __init__(self, hidden_size: int, vocab_size: int, context_layers: int = 3,
+                 block_size: int = 5, markov_rank: int = 256):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.block_size = int(block_size)
+        self.fc = nn.Linear(int(context_layers) * self.hidden_size, self.hidden_size, bias=False)
+        self.norm = _RMSNorm(self.hidden_size)
+        self.noise_embed = nn.Parameter(torch.zeros(1, self.block_size, self.hidden_size))
+        nn.init.trunc_normal_(self.noise_embed, std=0.02)
+        self.lm_head = nn.Linear(self.hidden_size, int(vocab_size), bias=False)
+        self.markov = DSparkMarkovHead(vocab_size, markov_rank)
+        self.confidence = DSparkConfidenceHead(self.hidden_size, markov_rank)
+
+    @staticmethod
+    def extra_kv_cache_bytes() -> int:
+        return 0
+
+    def forward(self, hidden_states: Sequence[torch.Tensor], draft_ids: torch.Tensor):
+        if len(hidden_states) == 0:
+            raise ValueError("hidden_states must contain at least one layer")
+        b = hidden_states[0].shape[0]
+        k = draft_ids.shape[1]
+        if k > self.block_size:
+            raise ValueError(f"draft block length {k} exceeds block_size {self.block_size}")
+        fused = self.fc(torch.cat([h.reshape(b, -1) for h in hidden_states], dim=-1))
+        base = self.norm(fused).unsqueeze(1).expand(-1, k, -1)
+        noise = self.noise_embed[:, :k].expand(b, -1, -1)
+        h = base + noise
+        markov_bias, markov_emb = self.markov(draft_ids)
+        logits = self.lm_head(h) + markov_bias
+        confidence = self.confidence(h, markov_emb)
+        return {"logits": logits, "confidence": confidence}

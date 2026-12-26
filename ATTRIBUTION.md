@@ -74,3 +74,16 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 | OpenEuroLLM Prelude 9B / Mistral 5 Nano·Flash / Bienenelfe-Mini / Nanbeige4.3-3B | 见各自上游模型卡 | 见各自上游 | 仅记录于复筛文档，不并入代码 |
 
 逐项对比、许可与来源见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md)。
+
+
+## 2026-12-26 R2 追加：Ling-3.3-flash / GLM-5.4 细节 / GroupClip
+
+| 机制 | 来源 | 上游许可 | 本仓库落点 |
+|---|---|---|---|
+| 7:1 KDA/CSA 混合配比（72 层 = 63 KDA + 9 CSA） | Ling-3.3-flash（inclusionAI / Ant Group，2026-12-24） | MIT | `modeling_fusion.py::ling33_attn_types`、`ported/recipes/ling33_merge.json` |
+| DSpark 多层隐状态草稿器（读最后 3 个 CSA 层，提出最多 5 token） | Ling-3.3-flash DSpark（MIT）+ DeepSeek-V4.1-Flash-1214 DSpark 组件（MIT） | MIT | `ported/adapters/speculative.py::DSparkMultiLayerDrafter` |
+| 循环第二遍复用稀疏 top-k / Gated Progressive Updates | GLM-5.4（Z.ai，2026-12-23 开放权重） | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_reuse_index`、`loop_progressive_gate`） |
+| GroupClip 词嵌入与主干解耦梯度裁剪 | arXiv:2611.04449《Near-Zero Token Embeddings Silently Stall Training in Gated Sequence Models》 | 论文方法参考 | `ported/adapters/optim.py::group_clip_grad_norm_`、`Trainer`/`Distiller`/`--group-clip` |
+| QSA 4-token 块索引官方细节对照 | Qwen4-35B-A3B（Apache-2.0） | Apache-2.0 | `modeling_fusion.py::DSIndexer._qsa_block_select` 无 mask 快速路径 |
+
+仅记录未并入：Zen 7（Apache-2.0，Loop-LoRA/PLE overlay）、Theta 3B（MIT，权重空间编解码）、Molmo 3（Apache-2.0，3D pointing）、Tucano 3（Apache-2.0，葡萄牙语配方）、gpt-oss-safeguard（Apache-2.0，安全分类）。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)。

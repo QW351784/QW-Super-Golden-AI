@@ -18,6 +18,7 @@ from modeling_fusion import (
     audit_embedding_rows,
     gemma4_attn_pattern,
     gemma4_layer_windows,
+    ling33_attn_types,
     olmicro_attn_types,
 )
 from ported.adapters import (
@@ -41,6 +42,7 @@ from ported.adapters import (
     BlockDraftHead,
     DSparkConfidenceHead,
     DSparkMarkovHead,
+    DSparkMultiLayerDrafter,
     DFly2Drafter,
     Distiller,
     DFly2DraftLayer,
@@ -48,6 +50,7 @@ from ported.adapters import (
     build_dspark_draft_ids,
     build_target_layer_ids,
     extract_context_feature,
+    group_clip_grad_norm_,
     speculative_verify,
 )
 
@@ -98,6 +101,7 @@ class TestTrainer(unittest.TestCase):
                 lr=3e-3, total_steps=1, warmup_steps=0, stable_steps=0,
                 log_every=1, checkpoint_dir=td, checkpoint_every=1,
                 device="cpu", csv_path=str(Path(td) / "log.csv"),
+                group_clip=True,
             )
             trainer = Trainer(model, loader, tcfg)
             history = trainer.fit()
@@ -386,6 +390,81 @@ class TestOpenModelMechanisms(unittest.TestCase):
                             for k, v in teacher_before.items()))
         self.assertTrue(any(not torch.equal(student.state_dict()[k], v)
                             for k, v in student_before.items()))
+
+    def test_ling33_pattern_and_dspark_multilayer_drafter(self):
+        types = ling33_attn_types(72)
+        self.assertEqual(types.count("delta"), 63)
+        self.assertEqual(types.count("mla"), 9)
+        self.assertEqual(ling33_attn_types(8), ["delta"] * 7 + ["mla"])
+        drafter = DSparkMultiLayerDrafter(hidden_size=32, vocab_size=64,
+                                          context_layers=3, block_size=5)
+        hiddens = [torch.randn(2, 32) for _ in range(3)]
+        anchor = torch.randint(0, 64, (2,))
+        draft_ids = build_dspark_draft_ids(anchor, block_size=5, noise_token_id=63)
+        out = drafter(hiddens, draft_ids)
+        self.assertEqual(tuple(out["logits"].shape), (2, 5, 64))
+        self.assertEqual(tuple(out["confidence"].shape), (2, 5))
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+        self.assertEqual(drafter.extra_kv_cache_bytes(), 0)
+
+    def test_glm54_loop_reuse_index_and_progressive_gate(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_hidden_layers = 4
+        cfg.attn_types = ["delta", "mla", "mla", "mla"]
+        cfg.moe_layers = [True] * 4
+        cfg.loop_start_layer = 1
+        cfg.loop_end_layer = 3
+        cfg.loop_passes = 2
+        cfg.loop_reuse_index = True
+        cfg.loop_progressive_gate = True
+        model = FusionModel(cfg)
+        calls = []
+        model.layers[1].attn.indexer.register_forward_hook(lambda m, i, o: calls.append(1))
+        ids = torch.randint(0, cfg.vocab_size, (1, 6))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        # 第一遍 loop 内 2 个 MLA 层 + 循环后的 layer3 各跑一次 indexer；
+        # 循环第二遍复用第一遍 top-k mask，因此共 3 次
+        self.assertEqual(len(calls), 3)
+        # 对比关闭复用时第二遍会重新跑 indexer（共 5 次）
+        cfg2 = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg2.num_hidden_layers = 4
+        cfg2.attn_types = ["delta", "mla", "mla", "mla"]
+        cfg2.moe_layers = [True] * 4
+        cfg2.loop_start_layer = 1
+        cfg2.loop_end_layer = 3
+        cfg2.loop_passes = 2
+        model2 = FusionModel(cfg2)
+        calls2 = []
+        model2.layers[1].attn.indexer.register_forward_hook(lambda m, i, o: calls2.append(1))
+        model2(input_ids=ids)
+        self.assertEqual(len(calls2), 5)
+
+    def test_group_clip_decouples_embedding_and_backbone(self):
+        torch.manual_seed(0)
+        model = torch.nn.Module()
+        model.embed_tokens = torch.nn.Embedding(8, 4)
+        model.backbone = torch.nn.Linear(4, 4)
+        model.backbone.weight.grad = torch.full_like(model.backbone.weight, 0.2)
+        g = torch.full_like(model.embed_tokens.weight, 0.01)
+        g[0] = 1e20
+        model.embed_tokens.weight.grad = g.clone()
+        info = group_clip_grad_norm_(model, max_norm=1.0, use_fp64=True)
+        self.assertGreater(info["embedding_norm"], 1.0)
+        self.assertTrue(torch.isfinite(model.embed_tokens.weight.grad).all())
+        self.assertLessEqual(float(model.embed_tokens.weight.grad.norm()), 1.0001)
+        self.assertLessEqual(float(model.backbone.weight.grad.norm()), 1.0001)
+        # copy-free 变体与 FP64 结果一致且同样防溢出
+        model2 = torch.nn.Module()
+        model2.embed_tokens = torch.nn.Embedding(8, 4)
+        model2.backbone = torch.nn.Linear(4, 4)
+        model2.backbone.weight.grad = torch.full_like(model2.backbone.weight, 0.2)
+        model2.embed_tokens.weight.grad = g.clone()
+        group_clip_grad_norm_(model2, max_norm=1.0, use_fp64=False)
+        self.assertTrue(torch.isfinite(model2.embed_tokens.weight.grad).all())
+        self.assertLessEqual(float(model2.embed_tokens.weight.grad.norm()), 1.0001)
+        self.assertTrue(torch.allclose(model.embed_tokens.weight.grad,
+                                       model2.embed_tokens.weight.grad, rtol=1e-4, atol=1e-6))
 
     def test_hydra_shared_message_board_and_swarm(self):
         board = SharedMessageBoard()
