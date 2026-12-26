@@ -317,8 +317,7 @@ class FusionConfig:
 class KVCache:
     """无损增量解码缓存。
 
-    - MLA 层存 post-RoPE 的 k/v 和该层共享索引器的 idx_k；window>0 的层只保留
-      最近 window 个历史 token（`_cache_trim_window`），KV 内存不随上下文线性增长；
+    - MLA 层存 post-RoPE 的 k/v 和该层共享索引器的 idx_k；
     - DeltaNet / Mamba-2 存循环状态与 depthwise conv 的尾部原始输入；
     - last_ids 存最近 ngram_size-1 个 token，供 Engram 做因果 n-gram 查表。
     """
@@ -566,15 +565,6 @@ class MLAttention(nn.Module):
                     for i, attn_type in enumerate(cfg.attn_types) if attn_type == "mla"
                 ]
                 self.indexer_fast_ok = all(w == self.window and w > 0 for w in mla_windows)
-        # window>0 的层只需保留最近 window 个历史 key；跨层共享稀疏掩码且各 MLA 窗口
-        # 不一致时，各层缓存长度会不同、无法直接复用锚点掩码，保守保留完整缓存。
-        self.cache_window_ok = self.window > 0
-        if self.cache_window_ok and cfg.index_reuse_enabled and cfg.attn_types[layer_idx] == "mla":
-            mla_windows = [
-                cfg.window_for_layer(i)
-                for i, attn_type in enumerate(cfg.attn_types) if attn_type == "mla"
-            ]
-            self.cache_window_ok = all(w == self.window for w in mla_windows)
 
     def _attend_manual(self, q, k, v, keep):
         scores = torch.einsum("bhqd,bhkd->bhqk", q, k) / math.sqrt(self.head_dim)
@@ -617,16 +607,14 @@ class MLAttention(nn.Module):
         """
         b, h, t, _ = q.shape
         k_len = k.shape[2]
-        # 有界滑窗缓存只保存历史后缀，因此 key 的绝对位置从 k_start 开始。
-        k_start = max(0, position_offset + t - k_len)
         block = max(1, min(t, int(self.window)))
         outs = []
         for start in range(0, t, block):
             end = min(start + block, t)
             qs = position_offset + start
             qe = position_offset + end
-            k0 = max(0, qs - self.window - k_start)
-            k1 = min(k_len, qe - k_start)
+            k0 = max(0, qs - self.window)
+            k1 = min(k_len, qe)
             if k1 <= k0:
                 outs.append(q.new_zeros(b, h, end - start, v.shape[-1]))
                 continue
@@ -634,7 +622,7 @@ class MLAttention(nn.Module):
             kb = k[:, :, k0:k1]
             vb = v[:, :, k0:k1]
             q_pos = torch.arange(qs, qe, device=q.device)
-            k_pos = torch.arange(k_start + k0, k_start + k1, device=q.device)
+            k_pos = torch.arange(k0, k1, device=q.device)
             keep = k_pos[None, :] <= q_pos[:, None]
             keep = keep & (k_pos[None, :] >= (q_pos[:, None] - self.window))
             keep = keep[None, None]
@@ -675,8 +663,6 @@ class MLAttention(nn.Module):
         else:
             k_all, v_all = k, v
         k_len = k_all.shape[2]
-        total_positions = position_offset + t
-        k_start = max(0, total_positions - k_len)
 
         self._last_reuse_mask = None
         # 纯因果+滑窗（无外部 mask、无跨层复用）且索引器 top-k 覆盖全部可见位置时：
@@ -687,11 +673,7 @@ class MLAttention(nn.Module):
         key_mask = None
         if mask is not None:
             if mask.dim() == 2:
-                m_raw = mask
-                if m_raw.shape[-1] == total_positions and total_positions > k_len:
-                    # 有界滑窗缓存只保留后缀时，同步切到实际保留的 key 区间
-                    m_raw = m_raw[:, total_positions - k_len:]
-                m_key = m_raw[:, None, None, :].bool()
+                m_key = mask[:, None, None, :].bool()
                 if m_key.shape[-1] == 1:
                     m_key = m_key.expand(-1, -1, -1, k_len)
                 if m_key.shape[-1] == k_len:
@@ -717,16 +699,13 @@ class MLAttention(nn.Module):
         else:
             # 因果 + 滑窗 + DSA top-k（缓存模式下用绝对位置构造 mask）
             q_pos = torch.arange(position_offset, position_offset + t, device=x.device)
-            k_pos = k_start + torch.arange(k_len, device=x.device)
+            k_pos = torch.arange(k_len, device=x.device)
             keep = k_pos[None, :] <= q_pos[:, None]
             if self.window > 0:
                 keep &= k_pos[None, :] >= (q_pos[:, None] - self.window)
             keep = keep[None, None]
             if mask is not None:
-                m_raw = mask
-                if m_raw.shape[-1] == total_positions and total_positions > k_len:
-                    m_raw = m_raw[..., total_positions - k_len:]
-                m = m_raw if m_raw.dim() == 4 else m_raw[:, None, None, :]
+                m = mask if mask.dim() == 4 else mask[:, None, None, :]
                 keep = keep & m.bool()
             if self.indexer is not None:
                 if reuse_sparse is not None:
@@ -768,14 +747,6 @@ class MLAttention(nn.Module):
                 out = self._attend_sdpa(q, k_all, v_all, keep, sink_augmented=False)
         else:
             out = self._attend_manual(q, k_all, v_all, keep)
-
-        # 滑窗层：当前块算完后只保留最近 window 个真实 token，KV 内存从 O(T) 降到 O(window)；
-        # k_all 局部变量仍指向当前块的完整 key/value，不影响本次注意力输出。
-        if past is not None and self.cache_window_ok:
-            _cache_trim_window(past, "k", 2, self.window, lead)
-            _cache_trim_window(past, "v", 2, self.window, lead)
-            if "idx_k" in past:
-                _cache_trim_window(past, "idx_k", 1, self.window, 0)
 
         if self.gate is not None:
             out = out * torch.sigmoid(self.gate(x)).transpose(1, 2).unsqueeze(-1)
@@ -891,45 +862,6 @@ def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int 
     if leading:
         past[f"_{key}_aug"] = buf.narrow(dim, 0, leading + new_len)
     return view
-
-
-def _cache_trim_window(past: dict, key: str, dim: int, max_len: int, leading: int = 0):
-    """滑窗注意力的有界 KV 缓存：只保留最近 max_len 个 token，压缩后仍用预留缓冲。
-
-    对于 window>0 的层，下一次查询最多只会看到此前 max_len 个 key，更早的历史
-    永远被滑窗掩码排除。这里按整块滑动方式裁剪（每 max_len+slack 步一次），
-    不改变任何前向结果，只把 KV 内存从 O(T) 降为 O(window)。
-    """
-    cur = past.get(key)
-    if cur is None or max_len <= 0:
-        return
-    cur_len = cur.shape[dim]
-    slack = max(256, max_len)
-    if cur_len < max_len + slack:
-        return
-    keep = max_len
-    target_cap = leading + keep + slack
-    buf_key = f"_{key}_buf"
-    buf = past.get(buf_key)
-    with torch.no_grad():
-        # 仅在到达阈值时执行：此时 cur_len>=2*max_len（或 >=max_len+256），
-        # 源区间 [cur_len-keep, cur_len) 与目标区间 [0, keep) 在缓冲中不重叠。
-        src = cur.narrow(dim, cur_len - keep, keep).detach()
-        if buf is not None and buf.shape[dim] == target_cap:
-            if leading:
-                buf.narrow(dim, 0, leading).zero_()
-            buf.narrow(dim, leading, keep).copy_(src)
-        else:
-            shape = list(cur.shape)
-            shape[dim] = target_cap
-            buf = cur.new_empty(shape)
-            if leading:
-                buf.narrow(dim, 0, leading).zero_()
-            buf.narrow(dim, leading, keep).copy_(src)
-            past[buf_key] = buf
-        past[key] = buf.narrow(dim, leading, keep)
-        if leading:
-            past[f"_{key}_aug"] = buf.narrow(dim, 0, leading + keep)
 
 
 def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict]):

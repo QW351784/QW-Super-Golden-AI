@@ -78,13 +78,6 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
-## 4. 2026-12-26 R7 已落地（同能力工程优化；不改任何锁定参数）
-
-| # | 项 | 落点 | 结果 |
-|---|---|---|---|
-| R7-1 | 滑窗层有界 KV 缓存 | `modeling_fusion.py::_cache_trim_window` + `MLAttention.cache_window_ok`：window>0 的 MLA/SWA 层在每次前向后只保留最近 window 个真实 token（含 idx_k），缓冲容量固定为 `window + max(256, window)`，每 ≥256 步才整理一次；`_attend_windowed` 与回退路径按缓存绝对起点 `k_start` 对齐位置；2D/4D padding mask 同步切到保留后缀 | 默认 96 层配置（24 个 MLA 层，window=128）按 fp16 计，170,929 上下文 KV 从 **125.19 GiB → 288.75 MiB**（另 idx_k 缓冲 2.25 MiB，合计约 291 MiB，**约 430× 更小**）；不减层、不改窗口/索引器/预算，输出不变；每 256 步一次的窗口搬运相对注意力读取开销 <0.5% |
-| R7-2 | 有界缓存等价验证 | `ported/tests/test_fast_paths.py::test_windowed_kv_cache_bounded_matches_full_path` | 覆盖长 prefill 直接裁剪、150+130 分块 prefill 先扩容再裁剪、单步解码跨越阈值三条路径；与无 cache 全量前向 logits 误差 <1e-4；58 项单测、`test_forward.py`、参数统计全部通过 |
-
 ## 4. 2026-12-26 R6 已落地（同能力工程优化；不改任何锁定参数）
 
 | # | 项 | 落点 | 结果 |
