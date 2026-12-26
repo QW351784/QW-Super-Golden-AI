@@ -1,4 +1,4 @@
-name: max-compress
+name: max-compress-esd
 on:
   push:
     branches: [compress-ci]
@@ -8,12 +8,40 @@ permissions:
   contents: read
 
 jobs:
-  compress:
+  cmix:
     runs-on: ubuntu-latest
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
+      - name: Build cmix with PPMD limited to 2GB
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential git >/dev/null
+          git clone -q --depth 1 https://github.com/byronknoll/cmix.git /tmp/cmix
+          sed -i 's/new PPMD::PPMD(25, 14000/new PPMD::PPMD(25, 2048/' /tmp/cmix/src/predictor.cpp
+          grep -n 'new PPMD::PPMD' /tmp/cmix/src/predictor.cpp
+          cd /tmp/cmix && make CXX=g++ -j2 >/tmp/cmix-build.log 2>&1
+      - name: Stage and tar
+        run: |
+          python3 .github/scripts/stage.py
+          ls -l out
+      - name: Run cmix single core
+        run: |
+          set -x
+          /usr/bin/time -f "cmix_esd rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -c /tmp/cmix/dictionary/english.dic out/esd.tar out/esd.tar.cmix || true
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cmix-esd
+          path: out/esd.tar.cmix
+          if-no-files-found: warn
 
+  paq11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
       - name: Build paq8px
         run: |
           sudo apt-get update -qq
@@ -21,24 +49,23 @@ jobs:
           git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
           cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
           cmake --build /tmp/paq8px/build -j2 >/dev/null
-          /tmp/paq8px/build/paq8px 2>&1 | head -2
-
       - name: Stage and tar
         run: |
           python3 .github/scripts/stage.py
           ls -l out
-
-      - name: Run paq8px -10LT single core
+      - name: Add swap and run paq8px -11LT single core
         run: |
           set -x
-          for n in esd; do
-            /usr/bin/time -f "paq_${n} rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT out/$n.tar out/$n.tar.paq8px || true
-          done
+          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          /usr/bin/time -f "paq11 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -11LT out/esd.tar out/esd.tar.paq8px || true
           ls -l out
-
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: compress-results-esd
-          path: |
-            out/esd.tar.paq8px
+          name: paq11-esd
+          path: out/esd.tar.paq8px
           if-no-files-found: warn
