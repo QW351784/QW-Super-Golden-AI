@@ -8,18 +8,30 @@ permissions:
   contents: read
 
 jobs:
-  cmix:
+  cmix_balanced:
     runs-on: ubuntu-latest
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
-      - name: Build cmix with PPMD limited to 2GB
+      - name: Build cmix trimmed to fit 16GB
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential git >/dev/null
           git clone -q --depth 1 https://github.com/byronknoll/cmix.git /tmp/cmix
-          sed -i 's/new PPMD::PPMD(25, 14000/new PPMD::PPMD(25, 2048/' /tmp/cmix/src/predictor.cpp
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/cmix/src/predictor.cpp')
+          s = p.read_text().replace('new PPMD::PPMD(25, 14000', 'new PPMD::PPMD(25, 1024')
+          p.write_text(s)
+          p = Path('/tmp/cmix/src/models/fxcmv1.cpp')
+          s = p.read_text()
+          old = "void __attribute__ ((noinline)) Init(U32 m1, int c, int s3,const U8 *nn1,int cs4,int k,int u,short *st){\n    C=c&255;"
+          new = "void __attribute__ ((noinline)) Init(U32 m1, int c, int s3,const U8 *nn1,int cs4,int k,int u,short *st){\n    if (m1 > 16777216U) m1 = 16777216U;\n    C=c&255;"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          PY
           grep -n 'new PPMD::PPMD' /tmp/cmix/src/predictor.cpp
+          grep -n 'm1 > 16777216' /tmp/cmix/src/models/fxcmv1.cpp
           cd /tmp/cmix && make CXX=g++ -j2 >/tmp/cmix-build.log 2>&1
       - name: Stage and tar
         run: |
@@ -28,12 +40,12 @@ jobs:
       - name: Run cmix single core
         run: |
           set -x
-          /usr/bin/time -f "cmix_esd rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -c /tmp/cmix/dictionary/english.dic out/esd.tar out/esd.tar.cmix || true
+          /usr/bin/time -f "cmix_balanced rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/cmix/cmix -c /tmp/cmix/dictionary/english.dic out/esd.tar out/esd.tar.cmix || true
           ls -l out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cmix-esd
+          name: cmix-balanced-esd
           path: out/esd.tar.cmix
           if-no-files-found: warn
 
@@ -53,13 +65,13 @@ jobs:
         run: |
           python3 .github/scripts/stage.py
           ls -l out
-      - name: Add swap and run paq8px -11LT single core
+      - name: Add swapfile2 and run paq8px -11LT single core
         run: |
           set -x
-          sudo fallocate -l 12G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=12288
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo fallocate -l 12G /swapfile2 || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=12288
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2
+          sudo swapon /swapfile2
           free -h
           /usr/bin/time -f "paq11 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -11LT out/esd.tar out/esd.tar.paq8px || true
           ls -l out
@@ -67,5 +79,33 @@ jobs:
         if: always()
         with:
           name: paq11-esd
+          path: out/esd.tar.paq8px
+          if-no-files-found: warn
+
+  paq10_lstm5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paq8px
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git >/dev/null
+          git clone -q --depth 1 https://github.com/hxim/paq8px.git /tmp/paq8px
+          cmake -S /tmp/paq8px -B /tmp/paq8px/build -DCMAKE_BUILD_TYPE=Release >/dev/null
+          cmake --build /tmp/paq8px/build -j2 >/dev/null
+      - name: Stage and tar
+        run: |
+          python3 .github/scripts/stage.py
+          ls -l out
+      - name: Run paq8px -10LT -lstmlayers=5 single core
+        run: |
+          set -x
+          /usr/bin/time -f "paq10l5 rc=%x sec=%e maxrss=%M" taskset -c 0 /tmp/paq8px/build/paq8px -10LT -lstmlayers=5 out/esd.tar out/esd.tar.paq8px || true
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paq10-lstm5-esd
           path: out/esd.tar.paq8px
           if-no-files-found: warn
