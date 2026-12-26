@@ -78,6 +78,14 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-26 R6 已落地（同能力工程优化；不改任何锁定参数）
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R6-1 | 带 padding mask 的滑窗分块注意力 | `MLAttention.forward` 识别 2D key padding mask 与全 True 4D mask：2D mask 按窗口块切片参与 SDPA，不再展开 T×T 掩码；4D 全 True 直接走无 mask 快路径；共享 indexer 开启且 mask 非全 True 时保守回退 | 微基准 T=1024 / window=128 / 2D mask：全尺寸 mask 17.10ms → 分块 4.96ms（**3.45×**），输出误差 4.8e-7；带 padding 的 prefill/增量解码与手写全量路径误差 <1e-4 |
+| R6-2 | 分块 DeltaNet 的 einsum 改 matmul | `chunked_gated_delta_rule` 内 `kk/qk/out/state` 四处 einsum 改为矩阵乘 | 微基准 T=256：5.17ms → 4.46ms（**约 1.16×**），数值误差 0；逐 token 对照与缓存等价单测通过 |
+| R6-3 | Mamba-2 单 token 解码一步递推 | `Mamba2Block.forward` 在缓存 t==1 时直接更新 state 与输出，省去逐 token 循环的 list/stack | 仅消除 Python/分配开销，输出与 `_scan_loop` 等价；57 项单测、`test_forward.py` 与参数统计全部通过 |
+
 ## 4. 2026-12-26 R5 已落地（同能力工程优化；不改任何锁定参数）
 
 | # | 项 | 落点 | 结果 |

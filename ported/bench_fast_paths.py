@@ -253,6 +253,24 @@ def main():
     a, b = bench(conv_full, 10, 300), bench(conv_step, 10, 300)
     res["depthwise_conv_step_vs_conv1d_ms"] = [round(a, 3), round(b, 3), round(a / b, 2)]
 
+    # 10) 带 2D padding mask 的滑窗注意力：全尺寸 bool mask vs 分块切片 mask
+    mask2d = torch.ones(1, 1024, dtype=torch.bool)
+    mask2d[0, :100] = False
+    mask2d[0, 500] = False
+    key_mask = mask2d[:, None, None, :]
+    keep_masked = keep_full & key_mask
+
+    def attn_masked_full():
+        with torch.no_grad():
+            return attn._attend_sdpa(qw, kw, vw, keep_masked, sink_augmented=False)
+
+    def attn_masked_windowed():
+        with torch.no_grad():
+            return attn._attend_windowed(qw, kw, vw, 0, key_mask=key_mask)
+
+    a, b = bench(attn_masked_full, 2, 8), bench(attn_masked_windowed, 2, 8)
+    res["masked_windowed_prefill_attention_vs_full_ms"] = [round(a, 2), round(b, 2), round(a / b, 2)]
+
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

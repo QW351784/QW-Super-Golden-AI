@@ -227,6 +227,64 @@ class TestFastPaths(unittest.TestCase):
             self.assertLess((fast - cached).abs().max().item(), 1e-4)
             self.assertTrue(torch.isfinite(cached).all())
 
+    def test_windowed_attention_padding_mask_matches_full_path(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        cfg.num_hidden_layers = 2
+        cfg.attn_types = ["mla", "swa"]
+        cfg.moe_layers = [True, True]
+        cfg.sliding_window = 16
+        cfg.swa_window = 16
+        cfg.index_topk = 64
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 80))
+        # 左侧部分 padding（False），且 padding 落在滑窗之外/之内两种位置都覆盖
+        mask = torch.ones(2, 80, dtype=torch.bool)
+        mask[0, :9] = False
+        mask[1, 3:7] = False
+        mask[1, 30] = False
+        with torch.no_grad():
+            fast = model(input_ids=ids, attention_mask=mask)["logits"]
+            for layer in model.layers:
+                layer.attn.use_sdpa = False
+            ref = model(input_ids=ids, attention_mask=mask)["logits"]
+            for layer in model.layers:
+                layer.attn.use_sdpa = True
+            self.assertLess((fast - ref).abs().max().item(), 1e-4)
+
+            # 增量解码逐 token 累积 mask 也必须与全量手写 mask 路径一致
+            cache = KVCache(len(cfg.execution_schedule()))
+            out = model(input_ids=ids[:, :20], attention_mask=mask[:, :20], past_key_values=cache)
+            chunks = [out["logits"]]
+            for i in range(20, 80):
+                out = model(input_ids=ids[:, i:i + 1], attention_mask=mask[:, :i + 1],
+                            past_key_values=cache)
+                chunks.append(out["logits"])
+            cached = torch.cat(chunks, dim=1)
+            for layer in model.layers:
+                layer.attn.use_sdpa = False
+            cache_ref = KVCache(len(cfg.execution_schedule()))
+            out = model(input_ids=ids[:, :20], attention_mask=mask[:, :20],
+                        past_key_values=cache_ref)
+            ref_chunks = [out["logits"]]
+            for i in range(20, 80):
+                out = model(input_ids=ids[:, i:i + 1], attention_mask=mask[:, :i + 1],
+                            past_key_values=cache_ref)
+                ref_chunks.append(out["logits"])
+            ref_cached = torch.cat(ref_chunks, dim=1)
+        self.assertLess((cached - ref_cached).abs().max().item(), 1e-4)
+        self.assertTrue(torch.isfinite(cached).all())
+
+        # 全 True 的 4D mask 等价无 mask，也应走窗口快路径且结果一致
+        torch.manual_seed(0)
+        model4 = FusionModel(cfg).eval()
+        ids4 = torch.randint(0, cfg.vocab_size, (1, 80))
+        full4 = torch.ones(1, 1, 80, 80, dtype=torch.bool)
+        with torch.no_grad():
+            out_none = model4(input_ids=ids4)["logits"]
+            out_true = model4(input_ids=ids4, attention_mask=full4)["logits"]
+        self.assertLess((out_none - out_true).abs().max().item(), 1e-5)
+
     def test_shared_indexer_window_fast_path_guard(self):
         torch.manual_seed(0)
         cfg = tiny_cfg()

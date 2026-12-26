@@ -598,11 +598,12 @@ class MLAttention(nn.Module):
         bias[..., 0] = self.sink.to(q.dtype).view(1, h, 1)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, is_causal=False)
 
-    def _attend_windowed(self, q, k, v, position_offset: int):
+    def _attend_windowed(self, q, k, v, position_offset: int, key_mask: Optional[torch.Tensor] = None):
         """因果 + 滑窗掩码的分块 SDPA：每个 query 块只取可见 key 区间，数学等价。
 
         当 window 远小于历史长度时，把 O(T^2) 的全尺寸掩码/注意力降为每块
         O(block * (window + block))，解码单 token 时只读最后 window+1 个 key。
+        key_mask 形如 [B,1,1,k_len]，只对 key 维做 padding 屏蔽，不展开 T×T。
         """
         b, h, t, _ = q.shape
         k_len = k.shape[2]
@@ -624,7 +625,10 @@ class MLAttention(nn.Module):
             k_pos = torch.arange(k0, k1, device=q.device)
             keep = k_pos[None, :] <= q_pos[:, None]
             keep = keep & (k_pos[None, :] >= (q_pos[:, None] - self.window))
-            outs.append(self._attend_sdpa(qb, kb, vb, keep[None, None], sink_augmented=False))
+            keep = keep[None, None]
+            if key_mask is not None:
+                keep = keep & key_mask[:, :, :, k0:k1]
+            outs.append(self._attend_sdpa(qb, kb, vb, keep, sink_augmented=False))
         return torch.cat(outs, dim=2) if outs else q.new_zeros(b, h, 0, v.shape[-1])
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
@@ -663,8 +667,25 @@ class MLAttention(nn.Module):
         self._last_reuse_mask = None
         # 纯因果+滑窗（无外部 mask、无跨层复用）且索引器 top-k 覆盖全部可见位置时：
         # 索引器选择恒等于因果+窗口掩码，可直接跳过并走分块窗口 SDPA，不分配 T×T 全掩码。
+        # 常见 2D padding mask 只屏蔽 key 维，可在窗口分块路径按块切片，无需展开 T×T。
+        # 4D 等复杂 mask 仅在全 True（等价无 mask）时走窗口快路径，否则保守回退。
+        mask_fast = mask is None
+        key_mask = None
+        if mask is not None:
+            if mask.dim() == 2:
+                m_key = mask[:, None, None, :].bool()
+                if m_key.shape[-1] == 1:
+                    m_key = m_key.expand(-1, -1, -1, k_len)
+                if m_key.shape[-1] == k_len:
+                    if bool(m_key.all()):
+                        mask_fast = True
+                    elif not self.cfg.index_reuse_enabled:
+                        mask_fast = True
+                        key_mask = m_key
+            elif bool(mask.bool().all()):
+                mask_fast = True
         window_only = (
-            self.use_sdpa and self.window > 0 and mask is None and reuse_sparse is None
+            self.use_sdpa and self.window > 0 and mask_fast and reuse_sparse is None
             and (self.indexer is None or self.indexer_fast_ok)
         )
         keep = None
@@ -715,7 +736,7 @@ class MLAttention(nn.Module):
             past["v"] = v_all
 
         if window_only:
-            out = self._attend_windowed(q, k_all, v_all, position_offset)
+            out = self._attend_windowed(q, k_all, v_all, position_offset, key_mask=key_mask)
         elif self.use_sdpa:
             if (self.sink is not None and past is not None and "_k_aug" in past
                     and past["_k_aug"].shape[2] == k_len + 1):
@@ -774,7 +795,7 @@ def chunked_gated_delta_rule(
         # g_i = sum_{j<=i} log(alpha_j)，块内累计衰减
         g = torch.cumsum(ac.clamp_min(1e-6).log(), dim=-1)
         g_prev = torch.cat([torch.zeros_like(g[:, :, :1]), g[:, :, :-1]], dim=-1)
-        kk = torch.einsum("bhjd,bhid->bhij", kc, kc)          # k_i·k_j
+        kk = kc @ kc.transpose(-1, -2)                         # k_i·k_j
         strict = torch.tril(q.new_ones(length, length, dtype=torch.bool), diagonal=-1)
         tril_out = strict | torch.eye(length, dtype=torch.bool, device=q.device)
         # (I + L) U = beta * (V - exp(g_{i-1}) * K S_prev)
@@ -796,14 +817,14 @@ def chunked_gated_delta_rule(
         diff_o = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
         weights = torch.where(
             tril_out[None, None],
-            torch.exp(diff_o) * torch.einsum("bhid,bhjd->bhij", qc, kc),
+            torch.exp(diff_o) * (qc @ kc.transpose(-1, -2)),
             torch.zeros_like(kk),
         )
-        out = torch.exp(g).unsqueeze(-1) * (qc @ state) + torch.einsum("bhij,bhje->bhie", weights, upd)
+        out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
         outs.append(out)
         last_g = g[:, :, -1]
         kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
-        state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + torch.einsum("bhld,bhle->bhde", kw, upd)
+        state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + kw.transpose(-1, -2) @ upd
     return torch.cat(outs, dim=2), state
 
 
@@ -1018,8 +1039,14 @@ class Mamba2Block(nn.Module):
         A = -torch.exp(self.A_log)
 
         if past is not None and "state" in past:
-            # 增量解码：从缓存 state 继续，t 通常为 1
-            y4, state = self._scan_loop(xc, dt, A, Cc, past["state"])
+            # 增量解码：从缓存 state 继续；单 token 直接一步递推，避免 list/stack 开销
+            if t == 1:
+                x1 = xc[:, 0]
+                d = dt[:, 0].unsqueeze(-1)
+                state = torch.exp(d * A.view(1, -1, 1)) * past["state"] + d * x1
+                y4 = (Cc[:, 0].unsqueeze(-1) * state + self.D.view(1, -1, 1) * x1).unsqueeze(1)
+            else:
+                y4, state = self._scan_loop(xc, dt, A, Cc, past["state"])
             y = y4.reshape(b, t, self.d_inner)
         else:
             y4, state = chunked_mamba2_scan(xc, dt, A, Cc, self.D)
