@@ -31,23 +31,7 @@ jobs:
 
       - name: Stage and tar
         run: |
-          mkdir -p out
-          python3 - <<'PY'
-          from pathlib import Path
-          import shutil, subprocess
-          repo=Path('.').resolve()
-          for name,dest,skip_vendor in [('full','QW-Super-Golden-AI',False),('distill','QW-Super-Golden-AI-Distill',True)]:
-              root=Path('/tmp/stage')/name/dest
-              for p in sorted(repo.rglob('*')):
-                  rel=p.relative_to(repo)
-                  if '.git' in rel.parts or '.github' in rel.parts or '__pycache__' in rel.parts or p.suffix=='.pyc':
-                      continue
-                  if skip_vendor and rel.parts[:2]==('ported','vendor'):
-                      continue
-                  if p.is_file():
-                      q=root/rel; q.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(p,q)
-              subprocess.run('tar --sort=name --mtime="UTC 2026-12-26" --owner=0 --group=0 --numeric-owner -cf out/%s.tar .' % name, shell=True, cwd=Path('/tmp/stage')/name, check=True)
-          PY
+          python3 .github/scripts/stage.py
           ls -l out
 
       - name: Run paq8px -10LT single core
