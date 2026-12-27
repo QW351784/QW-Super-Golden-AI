@@ -78,6 +78,17 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R21 降本：分块 prefill 的 KV 缓冲按总容量预留，消除历史 KV 反复重分配/整段复制
+
+> R20 引入 `generate(..., prefill_chunk_size=...)` 后发现：`_cache_append` 默认缓冲只多留 `slack=256`，而分块 prefill 每个后缀块可达 4096 token，导致每次追加都会容量不足 → 重新 malloc 并把已有整段历史 K/V/idx_k 再复制一遍（O(块数²) 拷贝）。本轮按完整 prompt 总容量一次性预留，只改变分配策略，不改变 cache 形状/历史语义与输出。
+
+| 编号 | 优化点 | 实现 | 收益 |
+|---|---|---|---|
+| R21-1 | **KVCache 总容量预留提示** | `KVCache` 新增 `reserve_tokens`（默认 0，保持按需扩容行为）；`FusionModel.forward` 将 `cache.reserve_tokens` 写入各层 `layer_past["_reserve_tokens"]`；`_cache_append` 分配缓冲时容量取 `max(new_len + slack, reserve)`；`generate` 在设置 `prefill_chunk_size` 时令 `cache.reserve_tokens = input_ids.shape[1] + 256`（在命中前缀缓存恢复后同样按完整输入长度预留） | 分块 prefill 的每个 MLA 层 `k/v/idx_k` 缓冲只分配一次，后续块直接写入预留空间；不再每块重新分配并复制全部历史。锁定 10T 配置（`T=170,929, chunk=4096, 24 个 MLA 层, 64 heads, head_dim=v_head_dim=128, idx_head_dim=128, fp16`）下，原路径 42 块需 **41 次**缓冲重分配（每块一次），累计重复复制历史约 **3,526,656 token/层**，按 24 层合计少约 **2.54 TiB（2,795 GB）** 的历史 K/V/idx_k 拷贝；实测单次分块 prefill 对每个键仅发生 1 次缓冲分配 |
+| R21-2 | **验证覆盖** | `ported/tests/test_ported.py` 新增 `TestCacheReserveR21`：有/无 `reserve_tokens` 时 `_cache_append` 的缓冲对象复用与重分配对照、预留缓冲内容连续性、sink 前置零槽校验；既有分块 prefill 输出一致性测试继续通过 | 单测总数 91 → **92**，全部通过；锁定 `config.json` 默认 tiny logits 与 R20 对照误差 **0.0**，state_dict 键集合一致；`test_forward.py`、`bench_fast_paths.py` 正常；锁定参数统计仍为 **10028.63B / 877.99B / 880.27B**，能力配置 **10028.65B / 878.01B / 880.29B** |
+
+**R21 验证**：92 项单测全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度张量、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 10 组基准正常；`count_params.py` 输出与 R20 一致；未修改 `config.json`、`config_ollama_4060.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`，KV cache 仍保留完整历史形状与语义。
+
 ## 4. 2026-12-27 R20 能力与降本：生成时按需输出 logits + 可配置分块 prefill + 缓存短块卷积修复
 
 > 面向长 prompt 的 `FusionModel.generate`：不再为整段 prompt 计算 `[B,T,V]` 全词表 logits，并支持按 `prefill_chunk_size` 逐块推进 KV/状态；不改变默认 `forward` 行为、锁定配置、参数量与 KV cache 完整历史语义。

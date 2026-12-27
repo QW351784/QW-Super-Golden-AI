@@ -412,6 +412,10 @@ class KVCache:
         self.layers = [dict() for _ in range(num_layers)]
         self.seen = 0
         self.last_ids = None
+        # 可选容量提示：预计缓存总 token 数（例如分块 prefill 的完整 prompt 长度）。
+        # 首次分配 _k_buf/_v_buf/_idx_k_buf 时按该容量预留，后续分块追加不再反复
+        # 重新分配并整段复制历史 KV；默认 0 保持原有按需扩容行为。
+        self.reserve_tokens = 0
 
     def snapshot(self) -> dict:
         """返回紧凑、独立的前缀缓存快照（只复制有效张量，不带解码缓冲区）。
@@ -1480,7 +1484,8 @@ def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int 
     buf_key = f"_{key}_buf"
     buf = past.get(buf_key)
     if buf is None or buf.shape[dim] - leading < new_len:
-        cap = new_len + max(0, int(slack))
+        reserve = int(past.get("_reserve_tokens", 0) or 0)
+        cap = max(new_len + max(0, int(slack)), reserve)
         shape = list(new.shape)
         shape[dim] = cap + leading
         with torch.no_grad():
@@ -2778,6 +2783,8 @@ class FusionModel(nn.Module):
         for exec_idx, layer_idx in enumerate(schedule):
             layer = self.layers[layer_idx]
             layer_past = cache.layers[exec_idx] if cache is not None else None
+            if layer_past is not None and getattr(cache, "reserve_tokens", 0):
+                layer_past["_reserve_tokens"] = int(cache.reserve_tokens)
             reuse_sparse = None
             is_shared_anchor = False
             if self.cfg.index_reuse_enabled and layer.attn_type == "mla":
@@ -2947,6 +2954,10 @@ class FusionModel(nn.Module):
                     cache = prefix_cache.restore(entry)
                     prompt_ids = input_ids[:, hit:]
             prompt_len = prompt_ids.shape[1]
+            if prefill_chunk_size is not None:
+                # 分块 prefill：按完整 prompt 总投资 KV 缓冲容量，避免每个后缀块
+                # 追加时因容量不足反复 malloc/整段复制前缀历史（长上下文下是 O(块数²) 拷贝）。
+                cache.reserve_tokens = int(input_ids.shape[1]) + 256
             first_logits = None
             if prefill_chunk_size is not None and prompt_len > prefill_chunk_size:
                 # 分块 prefill：中间块跳过 lm_head（logits_to_keep=0），最后一块只算

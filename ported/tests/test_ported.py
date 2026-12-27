@@ -20,6 +20,7 @@ from modeling_fusion import (
     FusionModel,
     KVCache,
     PrefixKVCache,
+    _cache_append,
     normalize_thinking_level,
     thinking_level_spec,
     audit_embedding_rows,
@@ -965,6 +966,37 @@ class TestChunkedPrefillR20(unittest.TestCase):
             got = model.generate(ids, max_new_tokens=4, use_cache=True,
                                  prefix_cache=pc, prefill_chunk_size=3)
         self.assertTrue(torch.equal(ref, got))
+
+
+class TestCacheReserveR21(unittest.TestCase):
+    def test_cache_append_reserve_avoids_reallocation(self):
+        # 有容量提示：一次分配，后续多个 chunk 复用同一 _k_buf
+        past = {"_reserve_tokens": 32}
+        chunk = torch.randn(1, 2, 4, 3)
+        _cache_append(past, "k", chunk, dim=2, slack=16, leading=1)  # 首块直接存
+        self.assertEqual(past["k"].shape[2], 4)
+        _cache_append(past, "k", chunk, dim=2, slack=16, leading=1)  # 首次分配即按总容量预留
+        buf = past["_k_buf"]
+        self.assertEqual(past["k"].shape[2], 8)
+        self.assertEqual(past["_k_aug"].shape[2], 9)
+        for _ in range(4):
+            _cache_append(past, "k", chunk, dim=2, slack=16, leading=1)
+            self.assertIs(past["_k_buf"], buf)
+        self.assertEqual(past["k"].shape[2], 24)
+        self.assertEqual(buf.shape[2], 33)
+        self.assertTrue(torch.equal(past["k"][:, :, :4], chunk))
+        # 无容量提示：小块 slack 下发生多次重新分配
+        past2 = {}
+        _cache_append(past2, "k", chunk, dim=2, slack=2)
+        _cache_append(past2, "k", chunk, dim=2, slack=2)
+        b0 = past2["_k_buf"]
+        for _ in range(6):
+            _cache_append(past2, "k", chunk, dim=2, slack=2)
+        self.assertIsNot(past2["_k_buf"], b0)
+        # 预留缓冲内容连续正确，且 leading sink 槽为零
+        full = torch.cat([chunk] * 6, dim=2)
+        self.assertTrue(torch.equal(past["k"], full))
+        self.assertTrue(torch.equal(past["_k_aug"][:, :, 0], torch.zeros(1, 2, 3)))
 
 
 if __name__ == "__main__":
