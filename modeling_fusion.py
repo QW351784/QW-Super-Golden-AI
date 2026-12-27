@@ -1019,11 +1019,24 @@ class MLAttention(nn.Module):
         # 首次 prefill 若调用方传了空 cache（past={}），仍按完整历史语义写出 k/v/idx_k
         # 缓存；此时分块只省 q/kv_a/kv_b 等临时投影量，不改变缓存对象与原形状。
         cache_k = cache_v = cache_idx = None
+        cache_k_buf = cache_v_buf = cache_idx_buf = None
         if past is not None:
-            cache_k = x.new_empty(b, self.n_heads, t, self.head_dim)
-            cache_v = x.new_empty(b, self.n_heads, t, self.v_head_dim)
+            # 首块 prefill 直接把完整历史写入带余量的持久缓冲，并同步建立
+            # _k_buf/_v_buf/_idx_k_buf 与 sink 前置零槽；这样后续首次增量解码
+            # 直接写入预留空间，不再为整段历史做一次 malloc + 全量拷贝。
+            reserve = int(past.get("_reserve_tokens", 0) or 0)
+            cap = max(t + 256, reserve)
+            lead = 1 if self.sink is not None else 0
+            cache_k_buf = x.new_empty(b, self.n_heads, lead + cap, self.head_dim)
+            cache_v_buf = x.new_empty(b, self.n_heads, lead + cap, self.v_head_dim)
+            if lead:
+                cache_k_buf.narrow(2, 0, 1).zero_()
+                cache_v_buf.narrow(2, 0, 1).zero_()
+            cache_k = cache_k_buf.narrow(2, lead, t)
+            cache_v = cache_v_buf.narrow(2, lead, t)
             if self.indexer is not None:
-                cache_idx = x.new_empty(b, t, self.indexer.head_dim)
+                cache_idx_buf = x.new_empty(b, cap, self.indexer.head_dim)
+                cache_idx = cache_idx_buf.narrow(1, 0, t)
         k_tail = None
         v_tail = None
         # 跨时间块复用满块掩码、sink 偏置与带零槽 k/v 缓冲：滚动尾窗下从第二块起
@@ -1130,8 +1143,14 @@ class MLAttention(nn.Module):
         if past is not None:
             past["k"] = cache_k
             past["v"] = cache_v
+            past["_k_buf"] = cache_k_buf
+            past["_v_buf"] = cache_v_buf
+            if self.sink is not None:
+                past["_k_aug"] = cache_k_buf.narrow(2, 0, 1 + t)
+                past["_v_aug"] = cache_v_buf.narrow(2, 0, 1 + t)
             if cache_idx is not None:
                 past["idx_k"] = cache_idx
+                past["_idx_k_buf"] = cache_idx_buf
         return out
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
@@ -1139,7 +1158,10 @@ class MLAttention(nn.Module):
         b, t, _ = x.shape
         inference = not torch.is_grad_enabled()
         window = int(self.window) if self.window is not None else 0
-        fresh_past = past is None or len(past) == 0
+        # 仅以下划线开头的是容量/缓存别名等元数据（如 R21 的 _reserve_tokens），
+        # 不算真实历史；否则带预留提示的首次长 prefill 会误判成已有缓存而绕过
+        # 分块窗口快路径。
+        fresh_past = past is None or all(k.startswith("_") for k in past)
         if (inference and fresh_past and position_offset == 0
                 and t > self._INFER_CHUNK_TOKENS
                 and window > 0 and window < t and window <= self._INFER_CHUNK_TOKENS

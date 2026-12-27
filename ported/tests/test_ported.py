@@ -999,5 +999,48 @@ class TestCacheReserveR21(unittest.TestCase):
         self.assertTrue(torch.equal(past["_k_aug"][:, :, 0], torch.zeros(1, 2, 3)))
 
 
+class TestChunkedWindowCacheR22(unittest.TestCase):
+    def test_chunked_window_preallocates_kv_buffers_for_first_decode(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.sliding_window = 4
+        model = FusionModel(cfg).eval()
+        mla_layers = [i for i, lay in enumerate(model.layers) if lay.attn_type == "mla"]
+        self.assertTrue(mla_layers)
+        idx = mla_layers[0]
+        mla = model.layers[idx].attn
+        mla._INFER_CHUNK_TOKENS = 8
+        ids = torch.randint(0, cfg.vocab_size, (1, 20))
+        cache = KVCache(len(model.layers))
+        cache.reserve_tokens = 64
+        with torch.no_grad():
+            ref = model(input_ids=ids)["logits"]
+            out = model(input_ids=ids, past_key_values=cache, use_cache=True)
+            got = out["logits"]
+            self.assertEqual(float((ref - got).abs().max()), 0.0)
+            layer_past = cache.layers[idx]
+            self.assertIn("_k_buf", layer_past)
+            self.assertIn("_v_buf", layer_past)
+            self.assertIn("_idx_k_buf", layer_past)
+            lead = 1 if mla.sink is not None else 0
+            self.assertGreaterEqual(layer_past["_k_buf"].shape[2], lead + 64)
+            self.assertGreaterEqual(layer_past["_idx_k_buf"].shape[1], 64)
+            self.assertEqual(layer_past["k"].shape[2], 20)
+            k_buf, v_buf, idx_buf = (
+                layer_past["_k_buf"], layer_past["_v_buf"], layer_past["_idx_k_buf"]
+            )
+            # 首次增量解码：直接写预留缓冲，不重新分配、不整段复制历史
+            nxt = model(
+                input_ids=ids[:, :1], past_key_values=cache, use_cache=True
+            )["logits"]
+            self.assertIs(layer_past["_k_buf"], k_buf)
+            self.assertIs(layer_past["_v_buf"], v_buf)
+            self.assertIs(layer_past["_idx_k_buf"], idx_buf)
+            self.assertEqual(layer_past["k"].shape[2], 21)
+            if mla.sink is not None:
+                self.assertEqual(layer_past["_k_aug"].shape[2], 22)
+                self.assertEqual(float(layer_past["_k_aug"][:, :, 0].abs().max()), 0.0)
+        self.assertEqual(tuple(nxt.shape), (1, 1, cfg.vocab_size))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
