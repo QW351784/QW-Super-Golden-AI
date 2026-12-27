@@ -1533,7 +1533,7 @@ def _depthwise_causal_conv(conv: nn.Conv1d, x: torch.Tensor, past: Optional[dict
             if t >= tail_len:
                 new_tail = x_ct[:, :, -tail_len:]
             else:
-                new_tail = torch.cat([tail[:, t:], x_ct], dim=-1)
+                new_tail = torch.cat([tail[:, :, t:], x_ct], dim=-1)
             _store_tail(past, new_tail)
         else:
             xs = torch.cat([tail, x_ct], dim=-1)
@@ -2717,11 +2717,18 @@ class FusionModel(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         thinking_level: Optional[str] = None,
         thinking_budget_tokens: Optional[int] = None,
+        logits_to_keep: Optional[int] = None,
         **kwargs,
     ):
         level = normalize_thinking_level(
             self.cfg.thinking_level if thinking_level is None else thinking_level
         )
+        if logits_to_keep is not None:
+            logits_to_keep = int(logits_to_keep)
+            if logits_to_keep < 0:
+                raise ValueError("logits_to_keep must be >= 0")
+            if labels is not None:
+                raise ValueError("logits_to_keep cannot be combined with labels")
         spec = self.cfg.thinking_spec(level)
         budget = int(spec["thinking_budget_tokens"] if thinking_budget_tokens is None
                      else thinking_budget_tokens)
@@ -2825,10 +2832,18 @@ class FusionModel(nn.Module):
                     )
 
         hidden = self.norm(x)
-        logits = self.lm_head(hidden)
+        logits_keep = logits_to_keep
+        if logits_keep is None:
+            logits = self.lm_head(hidden)
+        elif logits_keep == 0:
+            # 长 prompt 分块 prefill 的中间块不需要 lm_head 输出。
+            logits = None
+        else:
+            keep = min(logits_keep, t)
+            logits = self.lm_head(hidden[:, t - keep:])
 
         mtp_logits = []
-        mtp_loss = logits.new_zeros(())
+        mtp_loss = hidden.new_zeros(())
         if self.training or labels is not None:
             for i, module in enumerate(self.mtp):
                 # h_t 拼接 emb(x_{t+i+1})，预测 x_{t+i+2}
@@ -2888,7 +2903,8 @@ class FusionModel(nn.Module):
     @torch.no_grad()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 8, use_cache: bool = True,
                  thinking_level: Optional[str] = None, thinking_budget_tokens: Optional[int] = None,
-                 prefix_cache: Optional[PrefixKVCache] = None):
+                 prefix_cache: Optional[PrefixKVCache] = None,
+                 prefill_chunk_size: Optional[int] = None):
         """贪心生成；use_cache=True 走 KVCache 增量解码，False 每步全量重算（用于等价对照）。
 
         thinking_level 控制五档深度思考（低/中/高/极高/最高），会贯穿每一步增量解码。
@@ -2904,12 +2920,17 @@ class FusionModel(nn.Module):
             cache = KVCache(len(schedule)) if use_cache else None
             if max_new_tokens <= 0:
                 return input_ids
+            if prefill_chunk_size is not None:
+                prefill_chunk_size = int(prefill_chunk_size)
+                if prefill_chunk_size < 1:
+                    raise ValueError("prefill_chunk_size must be >= 1")
             if cache is None:
                 ids = input_ids
                 for _ in range(max_new_tokens):
                     out = self.forward(
                         input_ids=ids, use_cache=False,
                         thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                        logits_to_keep=1,
                     )
                     nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
                     ids = torch.cat([ids, nxt], dim=1)
@@ -2917,23 +2938,44 @@ class FusionModel(nn.Module):
             # 带 KV cache：只把新生成 token 追加进列表，结束一次性拼接，避免每步
             # torch.cat([ids, nxt]) 把整段 prompt（长上下文下可达百万 token）重复拷贝。
             # 命中前缀缓存时跳过已缓存前缀，只 prefill 后缀（至少保留 1 个 token 取 logits）。
-            step_ids = input_ids
+            prompt_ids = input_ids
             if prefix_cache is not None and input_ids.shape[1] > 1:
                 entry, hit = prefix_cache.match(
                     input_ids, schedule=tuple(schedule), max_prefix=input_ids.shape[1] - 1
                 )
                 if hit > 0 and entry is not None:
                     cache = prefix_cache.restore(entry)
-                    step_ids = input_ids[:, hit:]
-            generated = []
-            for _ in range(max_new_tokens):
+                    prompt_ids = input_ids[:, hit:]
+            prompt_len = prompt_ids.shape[1]
+            first_logits = None
+            if prefill_chunk_size is not None and prompt_len > prefill_chunk_size:
+                # 分块 prefill：中间块跳过 lm_head（logits_to_keep=0），最后一块只算
+                # 最后一个位置的 logits（logits_to_keep=1），避免 [B,T,V] 巨型输出。
+                cs = prefill_chunk_size
+                for start in range(0, prompt_len, cs):
+                    end = min(start + cs, prompt_len)
+                    out = self.forward(
+                        input_ids=prompt_ids[:, start:end], past_key_values=cache, use_cache=True,
+                        thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                        logits_to_keep=1 if end == prompt_len else 0,
+                    )
+                    if end == prompt_len:
+                        first_logits = out["logits"]
+            else:
                 out = self.forward(
-                    input_ids=step_ids, past_key_values=cache, use_cache=True,
+                    input_ids=prompt_ids, past_key_values=cache, use_cache=True,
                     thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                    logits_to_keep=1,
                 )
-                nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
-                generated.append(nxt)
-                step_ids = nxt
+                first_logits = out["logits"]
+            generated = [first_logits[:, -1:].argmax(dim=-1)]
+            for _ in range(max_new_tokens - 1):
+                out = self.forward(
+                    input_ids=generated[-1], past_key_values=cache, use_cache=True,
+                    thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                    logits_to_keep=1,
+                )
+                generated.append(out["logits"][:, -1:].argmax(dim=-1))
             return torch.cat([input_ids, *generated], dim=1)
         finally:
             self.train(was_training)

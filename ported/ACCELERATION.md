@@ -78,6 +78,19 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R20 能力与降本：生成时按需输出 logits + 可配置分块 prefill + 缓存短块卷积修复
+
+> 面向长 prompt 的 `FusionModel.generate`：不再为整段 prompt 计算 `[B,T,V]` 全词表 logits，并支持按 `prefill_chunk_size` 逐块推进 KV/状态；不改变默认 `forward` 行为、锁定配置、参数量与 KV cache 完整历史语义。
+
+| 编号 | 优化/能力点 | 实现 | 收益 |
+|---|---|---|---|
+| R20-1 | **生成 prefill 只计算所需位置 logits** | `FusionModel.forward` 新增可选 `logits_to_keep: Optional[int] = None`：`None` 保持原全量 logits；`1` 只切片最后 1 个位置过 `lm_head`；`0` 跳过 `lm_head` 返回 `logits=None`（供分块 prefill 中间块使用）；与 `labels` 同用或负数抛 `ValueError`。`generate` 的 cache/非 cache 路径均改为 `logits_to_keep=1` | 锁定 10T 配置（hidden=8192、vocab=256,000、fp16）下，prefill 全量 logits 张量：T=4096 为 **1.95 GiB（2.10 GB）**、T=170,929 为 **81.5 GiB（87.5 GB）**（后者部署中根本不可落盘）；改后仅输出最后位置 `[1,1,V]` 约 **0.5 MB**。同时省掉 `lm_head` matmul：T=4096 约 **17.2 TFLOP**、T=170,929 约 **716.9 TFLOP**。默认 `forward` 调用仍返回全量 logits |
+| R20-2 | **可配置分块 prefill** | `FusionModel.generate(..., prefill_chunk_size=4096)`：prompt 后缀按块送入完整层与 KV cache，中间块 `logits_to_keep=0`，最后一块 `logits_to_keep=1`，随后正常增量解码；可与 `prefix_cache` 组合（先命中前缀缓存，再分块处理新后缀）；`prefill_chunk_size<1` 抛 `ValueError` | 长上下文 prefill 的整段激活峰值按块有界：默认 170,929 上下文 fp16 `[1,T,8192]` 单份激活约 **2.61 GiB → 4096 块约 64 MiB（约 1/41）**；KV cache 仍保留完整历史形状/语义。合成验证：tiny 双层 batch=2、prompt=23、chunk=7 的 `generate` 输出与整段 prefill / no-cache 逐 token 一致；`forward` 调用长度为 `[7,7,7,2,1,1,1]` |
+| R20-3 | **缓存短块 depthwise 卷积修复** | `_depthwise_causal_conv` 在已有 `conv_tail` 且当前块 `t < kernel_size-1` 时，尾窗更新由错误的 `tail[:, t:]` 改为 `tail[:, :, t:]`（正确沿时间维裁掉最旧 `t` 帧）；避免分块/后缀 prefill 末块较短时维度不匹配 | 缓存命中后的短后缀/分块 prefill（如 chunk 尾块 2 token、卷积 kernel=4）不再报错；与整段前向输出 `allclose(atol=1e-4)`；单测专门覆盖 |
+| R20-4 | **验证覆盖** | `ported/tests/test_ported.py` 新增 `TestChunkedPrefillR20` 三项：`logits_to_keep` 切片/跳过/错误；分块 prefill 输出一致且调用长度符合预期；缓存短块卷积与前缀缓存+分块生成一致 | 单测总数 88 → **91**，全部通过；锁定 `config.json` 默认 tiny logits 与 R19 对照 **0.0**，state_dict 键集合一致；`test_forward.py`、`bench_fast_paths.py` 正常；锁定参数统计仍为 **10028.63B / 877.99B / 880.27B**，能力配置 **10028.65B / 878.01B / 880.29B** |
+
+**R20 验证**：91 项单测全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度张量、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 10 组基准正常；`count_params.py` 输出与 R19 一致；未修改 `config.json`、`config_ollama_4060.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`，KV cache 仍保留完整历史形状与语义。
+
 ## 4. 2026-12-27 R19 能力与降本：前缀 KV 缓存复用 + Mamba-2 缓存续写分块 scan
 
 > 本轮把“服务层前缀缓存/上下文缓存”从清单中的未实现项落成模型层参考实现，并把缓存命中后的 Mamba-2 多 token 后缀 prefill 从逐 token 循环改为分块并行 scan；不改变锁定配置、参数量、KV cache 完整历史语义与默认输出。

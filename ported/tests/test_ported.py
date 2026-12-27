@@ -906,5 +906,66 @@ class TestPrefixCacheR19(unittest.TestCase):
         self.assertTrue(torch.allclose(out, full[:, 6:], atol=1e-4, rtol=1e-4))
 
 
+class TestChunkedPrefillR20(unittest.TestCase):
+    def test_logits_to_keep_slice_and_errors(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 13))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            one = model(input_ids=ids, logits_to_keep=1)["logits"]
+            zero = model(input_ids=ids, logits_to_keep=0)["logits"]
+        self.assertEqual(tuple(one.shape), (2, 1, cfg.vocab_size))
+        self.assertTrue(torch.allclose(one, full[:, -1:], atol=1e-4, rtol=1e-4))
+        self.assertIsNone(zero)
+        with self.assertRaises(ValueError):
+            model(input_ids=ids, logits_to_keep=-1)
+        with self.assertRaises(ValueError):
+            model(input_ids=ids, labels=ids, logits_to_keep=1)
+
+    def test_generate_prefill_chunk_size_matches_full(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 23))
+        seen_lens = []
+        orig = model.forward
+
+        def wrapped(*args, **kwargs):
+            inp = kwargs.get("input_ids", args[0] if args else None)
+            seen_lens.append(inp.shape[1])
+            return orig(*args, **kwargs)
+
+        model.forward = wrapped
+        with torch.no_grad():
+            full = model.generate(ids, max_new_tokens=4, use_cache=True)
+            seen_lens.clear()
+            chunked = model.generate(ids, max_new_tokens=4, use_cache=True, prefill_chunk_size=7)
+            chunked_lens = list(seen_lens)
+            nocache = model.generate(ids, max_new_tokens=4, use_cache=False)
+        self.assertTrue(torch.equal(full, chunked))
+        self.assertTrue(torch.equal(full, nocache))
+        self.assertEqual(chunked_lens, [7, 7, 7, 2, 1, 1, 1])
+        with self.assertRaises(ValueError):
+            model.generate(ids, max_new_tokens=1, prefill_chunk_size=0)
+
+    def test_short_cached_conv_chunk_and_prefix_chunked_generate(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 17))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            entry = model.prefill_prefix(ids[:, :10])
+            cache = KVCache.from_snapshot(entry["snapshot"])
+            # 后缀 t=2 小于 depthwise conv 的 kernel-1，覆盖缓存短块尾窗更新
+            short = model(input_ids=ids[:, 10:12], past_key_values=cache, use_cache=True)["logits"]
+            self.assertTrue(torch.allclose(short, full[:, 10:12], atol=1e-4, rtol=1e-4))
+            ref = model.generate(ids, max_new_tokens=4, use_cache=True)
+            pc = PrefixKVCache()
+            pc.put(entry)
+            got = model.generate(ids, max_new_tokens=4, use_cache=True,
+                                 prefix_cache=pc, prefill_chunk_size=3)
+        self.assertTrue(torch.equal(ref, got))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
