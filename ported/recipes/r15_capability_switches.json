@@ -1,5 +1,5 @@
 {
-  "title": "R15–R17 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考",
+  "title": "R15–R23 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考 + 跨层 KV 复用",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -59,7 +59,15 @@
       "status": "implemented_runtime_r17",
       "source": "客户端五档深度思考菜单（低/中/高/极高/最高）",
       "note": "配合 loop_start_layer/loop_end_layer 的 Loop Transformer 生效：档位提升中段循环遍数（不降低配置 loop_passes）；thinking_budget_tokens 提供 token 预算口径；forward/generate 可逐次传 thinking_level"
+    },
+    "kv_cross_layer_share": {
+      "config": {
+        "kv_share_group_size": 2
+      },
+      "status": "implemented_optional_r23",
+      "source": "DeepSeek-V4.1-Flash-1214 cross-layer KV reuse",
+      "note": "MLA 层每 N 层一组：组内首个 MLA 层为 KV 源层，其余层复用其 K/V（跳过多余 kv_a/kv_b/k_norm/K-RoPE 与自建 K/V cache），仍保留自己的 Q/gate/idx_k；默认 1 关闭；与 Loop 段配合时共享组不得跨越 loop 边界；不新增参数，能力配置 group=2 省 12/24 层 MLA K/V cache"
     }
   },
-  "ready_config": "config_capability.json（启用全部三个能力开关的 10T 能力实验配置；锁定 config.json 不变）"
+  "ready_config": "config_capability.json（启用 mHC/音频 patch/候选块/五档思考 Loop/跨层 KV 复用的 10T 能力实验配置；锁定 config.json 不变）"
 }

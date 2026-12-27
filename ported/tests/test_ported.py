@@ -1042,5 +1042,100 @@ class TestChunkedWindowCacheR22(unittest.TestCase):
         self.assertEqual(tuple(nxt.shape), (1, 1, cfg.vocab_size))
 
 
+class TestKvShareR23(unittest.TestCase):
+    def test_kv_share_mapping_cache_and_generate(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.kv_share_group_size = 2
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        self.assertEqual(cfg.mla_kv_source(0), 0)
+        self.assertEqual(cfg.mla_kv_source(1), 0)
+        self.assertIsNone(cfg.mla_kv_source(2))
+        torch.manual_seed(4)
+        model = FusionModel(cfg).eval()
+        src, tgt = model.layers[0].attn, model.layers[1].attn
+        self.assertTrue(src.kv_is_share_source)
+        self.assertIsNone(src.kv_share_source_layer)
+        self.assertFalse(tgt.kv_is_share_source)
+        self.assertEqual(tgt.kv_share_source_layer, 0)
+        self.assertTrue(src.kv_share_enabled and tgt.kv_share_enabled)
+        ids = torch.randint(0, cfg.vocab_size, (2, 19))
+        with torch.no_grad():
+            ref = model(input_ids=ids)["logits"]
+            out = model(input_ids=ids, use_cache=True)
+            cache = out["past_key_values"]
+            # 共享目标层不写自己的 K/V，只保留自己的 idx_k；源层保留完整 K/V
+            self.assertIn("k", cache.layers[0])
+            self.assertIn("v", cache.layers[0])
+            self.assertNotIn("k", cache.layers[1])
+            self.assertNotIn("v", cache.layers[1])
+            self.assertIn("idx_k", cache.layers[1])
+            self.assertEqual(float((ref - out["logits"]).abs().max()), 0.0)
+            full = model.generate(ids, max_new_tokens=4, use_cache=True)
+            chunked = model.generate(ids, max_new_tokens=4, use_cache=True, prefill_chunk_size=6)
+            nocache = model.generate(ids, max_new_tokens=4, use_cache=False)
+            entry = model.prefill_prefix(ids[:, :10])
+            pc = PrefixKVCache()
+            pc.put(entry)
+            prefixed = model.generate(ids, max_new_tokens=4, use_cache=True, prefix_cache=pc)
+        self.assertTrue(torch.equal(full, chunked))
+        self.assertTrue(torch.equal(full, nocache))
+        self.assertTrue(torch.equal(full, prefixed))
+        # 无 cache 前向结束应清理源层对 k/v 激活的引用
+        self.assertIsNone(src._last_k_plain)
+        self.assertIsNone(src._last_v_plain)
+
+    def test_kv_share_training_gradients_and_loop_guard(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.kv_share_group_size = 2
+        torch.manual_seed(5)
+        model = FusionModel(cfg)
+        ids = torch.randint(0, cfg.vocab_size, (1, 10))
+        out = model(input_ids=ids, logits_to_keep=1)
+        out["logits"].sum().backward()
+        src, tgt = model.layers[0].attn, model.layers[1].attn
+        self.assertIsNotNone(src.kv_a_proj.weight.grad)
+        self.assertGreater(float(src.kv_a_proj.weight.grad.abs().sum()), 0.0)
+        # 目标层 KV 投影不参与计算，梯度为 None；自己的 Q 投影仍正常训练
+        self.assertIsNone(tgt.kv_a_proj.weight.grad)
+        self.assertIsNone(tgt.kv_b_proj.weight.grad)
+        self.assertIsNotNone(tgt.q_a_proj.weight.grad)
+        self.assertGreater(float(tgt.q_a_proj.weight.grad.abs().sum()), 0.0)
+        # 非法分组大小
+        with self.assertRaises(ValueError):
+            FusionConfig(**{**cfg.__dict__, "kv_share_group_size": 0})
+        # 共享组跨越 Loop 边界（源在段外、目标在段内）必须拒绝
+        bad = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        bad.attn_types = ["mla", "delta", "mla", "delta"]
+        bad.kv_share_group_size = 2
+        bad.loop_start_layer = 1
+        bad.loop_end_layer = 3
+        bad.loop_passes = 2
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad.__dict__)
+        # 源/目标同处 Loop 段内：重复 pass 仍保持 cache/no-cache 一致
+        good = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        good.attn_types = ["delta", "mla", "mla", "delta"]
+        good.kv_share_group_size = 2
+        good.loop_start_layer = 1
+        good.loop_end_layer = 3
+        good.loop_passes = 2
+        torch.manual_seed(6)
+        m2 = FusionModel(good).eval()
+        ids2 = torch.randint(0, good.vocab_size, (1, 9))
+        with torch.no_grad():
+            a = m2.generate(ids2, max_new_tokens=3, use_cache=True)
+            b = m2.generate(ids2, max_new_tokens=3, use_cache=False)
+        self.assertTrue(torch.equal(a, b))
+        # 能力实验配置启用 kv_share_group_size=2 且不增参数
+        cap = FusionConfig.from_json(str(ROOT / "config_capability.json"))
+        self.assertEqual(cap.kv_share_group_size, 2)
+        src_layers = [i for i, t in enumerate(cap.attn_types)
+                      if t == "mla" and cap.mla_kv_source(i) == i]
+        self.assertEqual(len(src_layers), 12)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

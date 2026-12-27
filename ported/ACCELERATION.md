@@ -78,6 +78,17 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R23 能力增强：可选跨层 KV 复用（DeepSeek-V4.1 风格，默认关闭；能力配置 g=2 减半 MLA KV cache 与投影计算）
+
+> 补齐 DeepSeek-V4.1-Flash-1214 清单里此前未实现的“跨层 KV 复用”：把 MLA 层按每 N 层一组，同组后续层直接复用组内第一个 MLA 源层的 K/V，不再重复计算 `kv_a_proj/kv_b_proj`、`k_norm` 和 K 侧 RoPE，也不再写自己的 K/V cache；目标层仍保留自己的 Q 投影、注意力输出投影、门控和独立 `idx_k`（稀疏索引语义不变）。默认 `kv_share_group_size=1` 关闭，锁定配置 `config.json` 与 4060 配置不变；能力实验配置 `config_capability.json` 设为 `2`。
+
+| 编号 | 能力项 | 实现 | 收益与验证 |
+|---|---|---|---|
+| R23-1 | **MLA 跨层 KV 复用开关** | `FusionConfig.kv_share_group_size: int = 1`（默认 1 关闭，>=1）；`FusionConfig.mla_kv_source(layer_idx)` 把 MLA 层按 `kv_share_group_size` 分组并返回源层号（源层返回自身，非 MLA/关闭返回 None）；`MLAttention` 标记 `kv_is_share_source / kv_share_source_layer / kv_share_enabled`。源层前向暴露本次 plain K/V（`_last_k_plain/_last_v_plain`），目标层通过 `FusionBlock(kv_source=...)` 读取源层 K/V，跳过自己的 `kv_a_proj/kv_b_proj/k_norm/K-RoPE` 与 K/V 写入；`idx_k` 仍在目标层自己的 cache 中按 `has_idx_cache` 独立追加/读取。无 cache 前向也支持训练反传（梯度经源层 K/V 回传到源层 KV 投影，目标层 KV 投影不参与计算），前向结束后清理源层 K/V 引用 | 能力配置 `kv_share_group_size=2`：24 个 MLA 层中 12 个为 KV 源层、12 个复用源层；锁定 10T 上下文 `T=170,929, 64 heads, head_dim=v_head_dim=128, fp16` 下 MLA K/V cache 从 **125.19 GiB → 62.60 GiB（省 62.60 GiB / 67.21 GB）**；目标层每 token 少读约 **84.4M** KV 投影参数（12 层合计约 **1.01B** 权重参数量的投影不执行，预填充少约 **346.3 TFLOP**）。总参数量口径不变（模块保留以兼容 state_dict），锁定量 **10028.65B / 878.01B / 880.29B**。target/source 映射、cache 无 K/V、训练梯度、prefix/chunked generate 与 cache/no-cache 一致性均覆盖 |
+| R23-2 | **Loop 边界与兼容性防护** | `FusionConfig.__post_init__` 校验 `kv_share_group_size >= 1`；当启用 Loop 段且 `kv_share_group_size>1` 时，要求每个共享组的源/目标层不跨越 `loop_start_layer / loop_end_layer` 边界（否则第二遍目标层拿不到同遍源层 K/V 会明确抛 `ValueError`）。`kv_share_enabled` 的 MLA 层不走 `_forward_chunked_window`（该路径不保留可供同组目标读取的完整 K/V），其余路径保持原样 | 新增 `TestKvShareR23` 两项：映射/cache 结构/无 cache-prefill 与 chunked/prefix generate 一致性、无 cache 清理引用、训练梯度（源层 KV 梯度非空、目标层 KV 投影梯度为 None、目标层 Q 梯度正常）、非法分组大小与跨 Loop 边界报错、Loop 段内共享组 generate 一致、能力配置 12 个源层检查。单测总数 93 → **95**，全部通过；默认 tiny logits 与 R22 误差 **0.0**，state_dict 键集合一致；`test_forward.py`、`bench_fast_paths.py` 正常 |
+
+**R23 验证**：95 项单测全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度张量、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 10 组基准正常；`count_params.py config.json` 输出 **10028.63B / 877.99B / 880.27B**，`count_params.py config_capability.json` 输出 **10028.65B / 878.01B / 880.29B**（能力配置新增 `kv_share_group_size=2`，不新增参数）；未修改 `config.json`、`config_ollama_4060.json`、`config_4060_8g.json`、`config_hybrid_4060_16g.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。
+
 ## 4. 2026-12-27 R22 降本：分块窗口长 prefill 直接预分配 KV 缓冲，消除首次解码整段历史复制
 
 > R21 的低容量预留解决了分块 prefill 追加，但长上下文**单次整段前向**（`generate` 未指定 `prefill_chunk_size` 时走 `_forward_chunked_window`）仍先分配刚好 T 长度的 `k/v/idx_k` 缓存，首次增量解码再在 `_cache_append` 里重新分配带余量缓冲并把整段历史复制一次；同时 R21 写入的 `_reserve_tokens` 元数据会让 `len(past)!=0` 误判为“已有缓存”，可能绕过首次分块窗口快路径。

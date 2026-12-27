@@ -261,6 +261,10 @@ class FusionConfig:
     index_shared_every: int = 4
     # GLM-5.4：每 index_shared_every 个 MLA 层做一次完整 indexer，其余层复用其 top-k 选择
     index_reuse_enabled: bool = False
+    # DeepSeek-V4.1 风格跨层 KV 复用（可选，默认 1=关闭）：把 MLA 层按每 N 层分组，
+    # 每组第一个 MLA 层为 KV 源层，其余层复用源层的 K/V，不再重复投影/缓存自己的 K/V；
+    # 目标层仍保留自己的 Q、门控与 idx_k，参数量不变（未使用的 K/V 投影权重保留）。
+    kv_share_group_size: int = 1
     # GLM-5.4 Loop Transformer：中段 [loop_start_layer, loop_end_layer) 共享权重重复执行
     # loop_passes=1 表示不循环；loop_passes=2 表示该段执行两遍（存储层数不变）
     loop_start_layer: int = -1
@@ -318,6 +322,22 @@ class FusionConfig:
         self.thinking_level = normalize_thinking_level(self.thinking_level)
         if self.index_shared_every < 1:
             raise ValueError("index_shared_every must be >= 1")
+        if self.kv_share_group_size < 1:
+            raise ValueError("kv_share_group_size must be >= 1")
+        if self.kv_share_group_size > 1:
+            loop_configured = (0 <= self.loop_start_layer < self.loop_end_layer
+                               <= self.num_hidden_layers)
+            if loop_configured:
+                for li in range(self.num_hidden_layers):
+                    src = self.mla_kv_source(li)
+                    if src is not None and src != li:
+                        # 重复执行的 Loop 段里，源层与目标层必须同处段内或同处段外，
+                        # 否则第二遍目标层拿不到同遍源层新算的 K/V。
+                        if (src < self.loop_start_layer <= li
+                                or src < self.loop_end_layer <= li):
+                            raise ValueError(
+                                "kv_share_group_size groups must not cross loop boundaries"
+                            )
         if self.layer_windows is not None and len(self.layer_windows) != self.num_hidden_layers:
             raise ValueError("layer_windows length must equal num_hidden_layers")
         if self.num_residual_streams < 1:
@@ -354,6 +374,19 @@ class FusionConfig:
         if self.layer_windows is not None:
             return int(self.layer_windows[layer_idx])
         return int(self.swa_window if self.attn_types[layer_idx] == "swa" else self.sliding_window)
+
+    def mla_kv_source(self, layer_idx: int) -> Optional[int]:
+        """跨层 KV 复用：返回该 MLA 层的 K/V 源层号（源层返回自身）；关闭/非 MLA 返回 None。"""
+        if self.kv_share_group_size <= 1:
+            return None
+        if not (0 <= layer_idx < self.num_hidden_layers):
+            return None
+        if self.attn_types[layer_idx] != "mla":
+            return None
+        mla_ids = [i for i, t in enumerate(self.attn_types) if t == "mla"]
+        rank = mla_ids.index(layer_idx)
+        group = int(self.kv_share_group_size)
+        return mla_ids[(rank // group) * group]
 
     def thinking_spec(self, level: Optional[str] = None) -> dict:
         """返回当前/指定思考档位的 rank、loop_passes 与 thinking_budget_tokens。"""
@@ -869,6 +902,15 @@ class MLAttention(nn.Module):
                     for i, attn_type in enumerate(cfg.attn_types) if attn_type == "mla"
                 ]
                 self.indexer_fast_ok = all(w == self.window and w > 0 for w in mla_windows)
+        kv_src = cfg.mla_kv_source(layer_idx)
+        self.kv_share_enabled = kv_src is not None
+        self.kv_is_share_source = bool(self.kv_share_enabled and kv_src == layer_idx)
+        self.kv_share_source_layer = (
+            kv_src if (self.kv_share_enabled and not self.kv_is_share_source) else None
+        )
+        # 源层向同组后续目标层暴露本次前向的 plain K/V（不含 sink 槽）；前向结束即清理。
+        self._last_k_plain = None
+        self._last_v_plain = None
 
     def _attend_manual(self, q, k, v, keep):
         scores = torch.einsum("bhqd,bhkd->bhqk", q, k) / math.sqrt(self.head_dim)
@@ -1154,7 +1196,8 @@ class MLAttention(nn.Module):
         return out
 
     def forward(self, x, cos, sin, mask=None, past=None, position_offset: int = 0,
-                reuse_sparse: Optional[torch.Tensor] = None, input_norm=None, **kwargs):
+                reuse_sparse: Optional[torch.Tensor] = None, input_norm=None,
+                kv_source: Optional[dict] = None, **kwargs):
         b, t, _ = x.shape
         inference = not torch.is_grad_enabled()
         window = int(self.window) if self.window is not None else 0
@@ -1166,6 +1209,7 @@ class MLAttention(nn.Module):
                 and t > self._INFER_CHUNK_TOKENS
                 and window > 0 and window < t and window <= self._INFER_CHUNK_TOKENS
                 and self.use_sdpa and mask is None and reuse_sparse is None
+                and not self.kv_share_enabled
                 and (self.indexer is None or self.indexer_fast_ok)):
             return self._forward_chunked_window(
                 x, cos, sin, split_kv=False, past=past, input_norm=input_norm
@@ -1173,11 +1217,12 @@ class MLAttention(nn.Module):
         if input_norm is not None:
             x = input_norm(x)
         q = self.q_b_proj(self.q_a_proj(x)).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
-        kv_a = self.kv_a_proj(x)
-        # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在 q/kv_a
-        # 投影后即可用最后一次 x 算 gate 与缓存 idx_k，并立刻释放 [B,T,H] 输入；这样后续
-        # kv_b_proj 展开与 k 拼接、注意力、o_proj 都不再与输入激活重叠（默认上下文
-        # 170,929 fp16 少常驻约 2.61 GiB）。其余路径保持原有惰性计算顺序。
+        shared_kv_target = self.kv_share_source_layer is not None
+        # 目标层复用源层 KV，不投影自己的 kv_a；普通层先投影再释放 x，避免后续路径拿不到 x。
+        kv_a = None if shared_kv_target else self.kv_a_proj(x)
+        # 常见推理路径（无外部 mask、无跨层复用、目标窗口且 indexer 可跳过）在 q 投影后
+        # 即可用最后一次 x 算 gate 与缓存 idx_k，并立刻释放 [B,T,H] 输入；其余路径保持
+        # 原有惰性计算顺序。
         simple_window = (
             inference and self.use_sdpa and self.window > 0 and mask is None
             and reuse_sparse is None and (self.indexer is None or self.indexer_fast_ok)
@@ -1190,60 +1235,84 @@ class MLAttention(nn.Module):
             if self.indexer is not None and past is not None:
                 early_idx_k = self.indexer.k_proj(x)
             del x
-        kv_c, k_rope = kv_a[..., : self.cfg.kv_lora_rank], kv_a[..., self.cfg.kv_lora_rank:]
-        if inference and t >= 256:
-            # 长 prefill：把单次 [kv_lora] -> [H*(nope+V)] 投影拆成 nope/v 两次输出，
-            # 避免先落一份完整的 kv 组合缓冲（默认 170,929 fp16 约 3.91 GiB）再切出
-            # v 视图把整份缓冲拖到注意力结束；只在长 prefill 走，解码仍保留单 GEMM
-            # 避免额外整理权重的开销。数学上仍是同一组 kv_b_proj 权重。
-            w = self.kv_b_proj.weight.view(self.n_heads, self.nope_dim + self.v_head_dim, -1)
-            wk = w[:, : self.nope_dim].reshape(self.n_heads * self.nope_dim, -1)
-            k_nope = F.linear(kv_c, wk).view(b, t, self.n_heads, self.nope_dim)
-            del wk
-            wv = w[:, self.nope_dim:].reshape(self.n_heads * self.v_head_dim, -1)
-            v = F.linear(kv_c, wv).view(b, t, self.n_heads, self.v_head_dim)
-            del wv
-            k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
-            k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
-            v = v.transpose(1, 2)
-            del kv_a, kv_c, k_rope, k_nope
+        k = v = None
+        if shared_kv_target:
+            # 跨层 KV 复用：直接读取同一前向中源层算好的 K/V（已做过源层的 norm/RoPE），
+            # 目标层不再重复 kv_a_proj/kv_b_proj、k_norm 与 k 的 RoPE，也不写自己的 k/v cache。
+            if kv_source is None or kv_source.get("k") is None or kv_source.get("v") is None:
+                raise RuntimeError("KV 共享目标层需要同一前向中源层产出的 k/v")
+            k_all = kv_source["k"]
+            v_all = kv_source["v"]
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+            if self.use_rope:
+                if torch.is_grad_enabled():
+                    q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
+                    q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
+                    del q_rot, q_pass
+                else:
+                    apply_rotary_inplace(q[..., : self.rope_dim], cos, sin)
         else:
-            kv = self.kv_b_proj(kv_c).view(b, t, self.n_heads, self.nope_dim + self.v_head_dim)
-            k_nope, v = kv[..., : self.nope_dim], kv[..., self.nope_dim:]
-            k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
-            k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
-            v = v.transpose(1, 2)
-            # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
-            del kv_a, kv_c, k_rope, k_nope, kv
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-
-        if self.use_rope:
-            if torch.is_grad_enabled():
-                q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
-                k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
-                q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
-                k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
-                # 删除旧 q/k 的切片视图，否则 rope 新建 q/k 后旧张量会一直被视图引用到函数结束
-                del q_rot, q_pass, k_rot, k_pass
+            kv_c, k_rope = kv_a[..., : self.cfg.kv_lora_rank], kv_a[..., self.cfg.kv_lora_rank:]
+            if inference and t >= 256:
+                # 长 prefill：把单次 [kv_lora] -> [H*(nope+V)] 投影拆成 nope/v 两次输出，
+                # 避免先落一份完整的 kv 组合缓冲（默认 170,929 fp16 约 3.91 GiB）再切出
+                # v 视图把整份缓冲拖到注意力结束；只在长 prefill 走，解码仍保留单 GEMM
+                # 避免额外整理权重的开销。数学上仍是同一组 kv_b_proj 权重。
+                w = self.kv_b_proj.weight.view(self.n_heads, self.nope_dim + self.v_head_dim, -1)
+                wk = w[:, : self.nope_dim].reshape(self.n_heads * self.nope_dim, -1)
+                k_nope = F.linear(kv_c, wk).view(b, t, self.n_heads, self.nope_dim)
+                del wk
+                wv = w[:, self.nope_dim:].reshape(self.n_heads * self.v_head_dim, -1)
+                v = F.linear(kv_c, wv).view(b, t, self.n_heads, self.v_head_dim)
+                del wv
+                k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+                k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+                v = v.transpose(1, 2)
+                del kv_a, kv_c, k_rope, k_nope
             else:
-                # 推理不保留计算图：直接把 rotary 写回 q/k，省掉新 q、新 k 两份整段分配。
-                # q/k 之后只供本次注意力使用，原地改写不改变对外可见状态或缓存历史。
-                apply_rotary_inplace(q[..., : self.rope_dim], cos, sin)
-                apply_rotary_inplace(k[..., : self.rope_dim], cos, sin)
-        # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
+                kv = self.kv_b_proj(kv_c).view(b, t, self.n_heads, self.nope_dim + self.v_head_dim)
+                k_nope, v = kv[..., : self.nope_dim], kv[..., self.nope_dim:]
+                k_rope = k_rope[:, None].expand(-1, self.n_heads, -1, -1)
+                k = torch.cat([k_nope.transpose(1, 2), k_rope], dim=-1)
+                v = v.transpose(1, 2)
+                # k/rope 已复制进新张量，及时释放投影中间量（尤其 kv_a 及旧 q/k 视图）
+                del kv_a, kv_c, k_rope, k_nope, kv
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+
+            if self.use_rope:
+                if torch.is_grad_enabled():
+                    q_rot, q_pass = q[..., : self.rope_dim], q[..., self.rope_dim:]
+                    k_rot, k_pass = k[..., : self.rope_dim], k[..., self.rope_dim:]
+                    q = torch.cat([apply_rotary(q_rot, cos, sin), q_pass], dim=-1)
+                    k = torch.cat([apply_rotary(k_rot, cos, sin), k_pass], dim=-1)
+                    # 删除旧 q/k 的切片视图，否则 rope 新建 q/k 后旧张量会一直被视图引用到函数结束
+                    del q_rot, q_pass, k_rot, k_pass
+                else:
+                    # 推理不保留计算图：直接把 rotary 写回 q/k，省掉新 q、新 k 两份整段分配。
+                    # q/k 之后只供本次注意力使用，原地改写不改变对外可见状态或缓存历史。
+                    apply_rotary_inplace(q[..., : self.rope_dim], cos, sin)
+                    apply_rotary_inplace(k[..., : self.rope_dim], cos, sin)
+            # use_rope=False 时走 NoPE（Kimi Gated MLA / Olmicro / Muse 全局层 / Ergo 全局层）
 
         # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算。
         # sink 开启时在缓存缓冲区最前面预留 1 个零槽，SDPA 直接用聚合视图，避免每步复制。
         has_cache = past is not None and "k" in past
         lead = 1 if self.sink is not None else 0
-        if has_cache:
-            k_all = _cache_append(past, "k", k, dim=2, leading=lead)
-            v_all = _cache_append(past, "v", v, dim=2, leading=lead)
+        if shared_kv_target:
+            k_len = k_all.shape[2]
         else:
-            k_all, v_all = k, v
-        k_len = k_all.shape[2]
+            if has_cache:
+                k_all = _cache_append(past, "k", k, dim=2, leading=lead)
+                v_all = _cache_append(past, "v", v, dim=2, leading=lead)
+            else:
+                k_all, v_all = k, v
+            k_len = k_all.shape[2]
+            # 源层暴露 plain K/V（供同组目标层读取）；前向结束后由 FusionModel 清理。
+            self._last_k_plain = k_all
+            self._last_v_plain = v_all
 
         self._last_reuse_mask = None
         # 纯因果+滑窗（无外部 mask、无跨层复用）且索引器 top-k 覆盖全部可见位置时：
@@ -1270,10 +1339,11 @@ class MLAttention(nn.Module):
             and (self.indexer is None or self.indexer_fast_ok)
         )
         keep = None
+        has_idx_cache = past is not None and "idx_k" in past
         if window_only:
             if self.indexer is not None and past is not None:
                 idx_k_new = early_idx_k if early_idx_k is not None else self.indexer.k_proj(x)
-                if has_cache:
+                if has_idx_cache:
                     _cache_append(past, "idx_k", idx_k_new, dim=1)
                 else:
                     past["idx_k"] = idx_k_new
@@ -1292,7 +1362,7 @@ class MLAttention(nn.Module):
                 if reuse_sparse is not None:
                     # GLM-5.4 IndexShare：后续层直接复用前一个完整 indexer 的 top-k 位置
                     keep = keep & reuse_sparse.bool()
-                elif has_cache:
+                elif has_idx_cache:
                     idx_k_new = self.indexer.k_proj(x)
                     idx_k_all = _cache_append(past, "idx_k", idx_k_new, dim=1)
                     sparse = self.indexer.step_keep(x, idx_k_all, keep, position_offset)
@@ -1312,7 +1382,7 @@ class MLAttention(nn.Module):
                     past["idx_k"] = self.indexer.k_proj(x)
                     # 首 token 只有 1 个可见位置，后续复用层直接沿用当前因果/窗口 mask
                     self._last_reuse_mask = keep
-        if past is not None:
+        if past is not None and not shared_kv_target:
             past["k"] = k_all
             past["v"] = v_all
 
@@ -2383,7 +2453,8 @@ class FusionBlock(nn.Module):
         self.ple = PerLayerEmbedding(cfg) if layer_idx in cfg.ple_layers and cfg.ple_vocab_size > 0 else None
 
     def forward(self, x, cos=None, sin=None, mask=None, input_ids=None, past=None,
-                past_ids=None, position_offset: int = 0, reuse_sparse=None, **kwargs):
+                past_ids=None, position_offset: int = 0, reuse_sparse=None,
+                kv_source=None, **kwargs):
         if self.engram is not None and input_ids is not None:
             x = x + self.engram(input_ids, past_ids=past_ids)
         if self.ple is not None and input_ids is not None:
@@ -2395,11 +2466,12 @@ class FusionBlock(nn.Module):
                 # [B,T,H] 归一化激活（默认 170,929 fp16 约 2.61 GiB）。
                 attn_out = self.attn(x, cos=cos, sin=sin, mask=mask,
                                      past=past, position_offset=position_offset,
-                                     reuse_sparse=reuse_sparse, input_norm=self.norm1)
+                                     reuse_sparse=reuse_sparse, input_norm=self.norm1,
+                                     kv_source=kv_source)
             else:
                 attn_out = self.attn(self.norm1(x), cos=cos, sin=sin, mask=mask,
                                      past=past, position_offset=position_offset,
-                                     reuse_sparse=reuse_sparse)
+                                     reuse_sparse=reuse_sparse, kv_source=kv_source)
         else:
             if inference:
                 attn_out = self.attn(x, past=past, input_norm=self.norm1)
@@ -2800,6 +2872,7 @@ class FusionModel(nn.Module):
         streams = self.streams.init(x)
         loop_prev = {}
         loop_reuse_cache = {}
+        shared_kv = {}
         mla_seen = 0
         last_reuse = None
         for exec_idx, layer_idx in enumerate(schedule):
@@ -2807,6 +2880,14 @@ class FusionModel(nn.Module):
             layer_past = cache.layers[exec_idx] if cache is not None else None
             if layer_past is not None and getattr(cache, "reserve_tokens", 0):
                 layer_past["_reserve_tokens"] = int(cache.reserve_tokens)
+            kv_source = None
+            share_src = getattr(layer.attn, "kv_share_source_layer", None)
+            if share_src is not None:
+                kv_source = shared_kv.get(share_src)
+                if kv_source is None:
+                    raise RuntimeError(
+                        f"KV 共享目标层 {layer_idx} 的源层 {share_src} 尚未在当前前向执行"
+                    )
             reuse_sparse = None
             is_shared_anchor = False
             if self.cfg.index_reuse_enabled and layer.attn_type == "mla":
@@ -2825,7 +2906,12 @@ class FusionModel(nn.Module):
                 x_in = x_in + torch.sigmoid(self.loop_gates[layer_idx](prev)) * prev
             y = layer(x_in, cos=cos, sin=sin, mask=attention_mask, input_ids=input_ids,
                       past=layer_past, past_ids=past_ids, position_offset=seen,
-                      reuse_sparse=reuse_sparse)
+                      reuse_sparse=reuse_sparse, kv_source=kv_source)
+            if getattr(layer.attn, "kv_is_share_source", False):
+                shared_kv[layer_idx] = {
+                    "k": layer.attn._last_k_plain,
+                    "v": layer.attn._last_v_plain,
+                }
             if self.loop_update_gates is not None and layer_idx in loop_prev:
                 # Gated Progressive Updates：y = prev + g*(y - prev)
                 prev = loop_prev[layer_idx]
@@ -2845,6 +2931,14 @@ class FusionModel(nn.Module):
             # 返回（Python for 变量重绑定时机），额外常驻一份 [B,T,H] 激活（默认
             # 170,929 上下文 fp16 约 2.61 GiB）；多流时的 x_in 也一并释放。
             del y, x_in
+        if shared_kv or any(getattr(l.attn, "kv_share_enabled", False) for l in self.layers):
+            # 清掉源层对本次 K/V 激活的引用，避免无 cache 前向结束后仍把上一批 k/v 拖在模块上。
+            for lay in self.layers:
+                attn = getattr(lay, "attn", None)
+                if attn is not None and hasattr(attn, "_last_k_plain"):
+                    attn._last_k_plain = None
+                    attn._last_v_plain = None
+            shared_kv.clear()
         x = self.streams.merge(streams)
 
         if cache is not None:

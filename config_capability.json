@@ -78,5 +78,6 @@
   "loop_end_layer": 64,
   "loop_passes": 1,
   "loop_reuse_index": true,
+  "kv_share_group_size": 2,
   "thinking_level": "中"
 }

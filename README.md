@@ -83,6 +83,8 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 2026-12-27 R22 降本（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：分块窗口长 prefill 直接把完整历史写入带余量的持久 KV 缓冲，首次增量解码不再重新分配并复制整段历史，锁定 10T 配置 T=170,929 下少约 **126.17 GiB（135.47 GB）** KV 拷贝，并消除约 **5.26 GiB** 单层瞬时峰值；同时修复 `_reserve_tokens` 元数据误判已有缓存的问题。93 项单测全部通过，默认 tiny logits 与 R21 误差 **0.0**。
 
+2026-12-27 R23 能力增强（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：新增 **DeepSeek-V4.1 风格可选跨层 KV 复用** `kv_share_group_size`（默认 1 关闭；`config_capability.json` 设为 2）：24 个 MLA 层中 12 个为 KV 源层、12 个复用源层 K/V，不再重复 K/V 投影与缓存。锁定 10T 配置 T=170,929 下 MLA K/V cache 省 **62.60 GiB（67.21 GB）**，目标层少执行约 **1.01B** 参数量的 KV 投影（约 **346.3 TFLOP** prefill）。95 项单测全部通过，默认 tiny logits 与 R22 误差 **0.0**，参数量不变。
+
 2026-12-26 R2 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)）：**Ling-3.3-flash** 7:1 KDA/CSA 配比 helper 与 DSpark 多层隐状态草稿器（`DSparkMultiLayerDrafter`）、**GLM-5.4** 循环索引复用（`loop_reuse_index`）与渐进门控（`loop_progressive_gate`）、**GroupClip** 解耦梯度裁剪（`group_clip_grad_norm_`，支持 `--group-clip`）、QSA 无 mask 快速路径；默认全部关闭，不改锁定 4060 参数。
 
 2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。
