@@ -21,6 +21,8 @@ from modeling_fusion import (
     KVCache,
     PrefixKVCache,
     _cache_append,
+    fp4_quantize,
+    fp4_dequantize,
     normalize_thinking_level,
     thinking_level_spec,
     audit_embedding_rows,
@@ -57,6 +59,7 @@ from ported.adapters import (
     DSparkMarkovHead,
     DSparkMultiLayerDrafter,
     DFly2Drafter,
+    ZayaSelfSpeculativeHead,
     Distiller,
     DFly2DraftLayer,
     HyMemoryLite,
@@ -1135,6 +1138,97 @@ class TestKvShareR23(unittest.TestCase):
         src_layers = [i for i, t in enumerate(cap.attn_types)
                       if t == "mla" and cap.mla_kv_source(i) == i]
         self.assertEqual(len(src_layers), 12)
+
+
+class TestR24Fp4KvAndSelfSpec(unittest.TestCase):
+    def _tiny_cfg(self, **overrides):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_fp4_roundtrip_and_kv_cache(self):
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 5, 32)
+        packed, scale = fp4_quantize(x, 16)
+        self.assertEqual(packed.dtype, torch.uint8)
+        self.assertEqual(packed.shape[-1], 16)
+        self.assertEqual(scale.shape[-1], 2)
+        y = fp4_dequantize(packed, scale, x.dtype, group_size=16, last_dim=32)
+        self.assertEqual(y.shape, x.shape)
+        self.assertLess(float((x - y).abs().mean()), 0.2)
+        # 非 16 整除通道也能补齐/裁回
+        x3 = torch.randn(1, 2, 3, 7)
+        p3, s3 = fp4_quantize(x3, 16)
+        y3 = fp4_dequantize(p3, s3, x3.dtype, group_size=16, last_dim=7)
+        self.assertEqual(y3.shape, x3.shape)
+        self.assertTrue(torch.isfinite(y3).all())
+
+        cfg = self._tiny_cfg(kv_cache_fp4=True, kv_fp4_group_size=16)
+        torch.manual_seed(7)
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 12))
+        with torch.no_grad():
+            out = model(input_ids=ids, use_cache=True, logits_to_keep=1)
+            cache = out["past_key_values"]
+            self.assertTrue(cache.kv_fp4)
+            self.assertEqual(cache.kv_fp4_group_size, 16)
+            layer0 = cache.layers[0]
+            self.assertIn("k_fp4_packed", layer0)
+            self.assertIn("k_fp4_scale", layer0)
+            self.assertNotIn("k", layer0)
+            self.assertNotIn("v", layer0)
+            # 4bit packed + 每16通道 fp16 scale，字节数显著低于 fp16 存储
+            packed_bytes = int(layer0["k_fp4_packed"].numel())
+            scale_bytes = int(layer0["k_fp4_scale"].numel()) * 2
+            cap_tokens = int(layer0["k_fp4_packed"].shape[2])
+            fp16_same_cap_bytes = cap_tokens * cfg.num_attention_heads * cfg.head_dim * 2
+            self.assertLess(packed_bytes + scale_bytes, fp16_same_cap_bytes)
+            # 继续解码仍可读取反量化后的历史并正常产出
+            out2 = model(
+                input_ids=torch.randint(0, cfg.vocab_size, (1, 1)),
+                past_key_values=cache, use_cache=True, logits_to_keep=1,
+            )
+            self.assertEqual(tuple(out2["logits"].shape), (1, 1, cfg.vocab_size))
+            self.assertTrue(torch.isfinite(out2["logits"]).all())
+            # snapshot/restore 保留 FP4 紧凑存储
+            restored = KVCache.from_snapshot(cache.snapshot())
+            self.assertTrue(restored.kv_fp4)
+            self.assertIn("k_fp4_packed", restored.layers[0])
+            self.assertNotIn("k", restored.layers[0])
+            # 前缀缓存路径也能在 FP4 还原 cache 上继续生成
+            entry = model.prefill_prefix(ids[:, :6])
+            pc = PrefixKVCache()
+            pc.put(entry)
+            gen = model.generate(ids[:, :6], max_new_tokens=2, use_cache=True, prefix_cache=pc)
+            self.assertEqual(tuple(gen.shape), (1, 8))
+
+    def test_zaya_self_speculative_matches_greedy(self):
+        cfg = self._tiny_cfg(self_speculative_block_size=4)
+        torch.manual_seed(9)
+        model = FusionModel(cfg).eval()
+        self.assertIsInstance(model.self_spec_head, ZayaSelfSpeculativeHead)
+        self.assertEqual(model.self_spec_head.extra_kv_cache_bytes(), 0)
+        ids = torch.randint(0, cfg.vocab_size, (1, 7))
+        with torch.no_grad():
+            greedy_cache = model.generate(ids, max_new_tokens=5, use_cache=True)
+            greedy = model.generate(ids, max_new_tokens=5, use_cache=False)
+            spec = model.generate_self_speculative(ids, max_new_tokens=5)
+            logits = model.self_spec_head(
+                torch.randn(2, 1, cfg.hidden_size),
+                torch.zeros(2, dtype=torch.long), model.lm_head,
+            )
+        self.assertTrue(torch.equal(greedy, greedy_cache))
+        self.assertTrue(torch.equal(greedy, spec))
+        self.assertEqual(tuple(logits.shape), (2, 4, cfg.vocab_size))
+        # 默认关闭：不创建草稿头、不增加默认参数
+        base = FusionModel(FusionConfig.from_json(str(ROOT / "config_tiny.json")))
+        self.assertIsNone(base.self_spec_head)
+        with self.assertRaises(ValueError):
+            base.generate_self_speculative(ids, max_new_tokens=2)
 
 
 if __name__ == "__main__":

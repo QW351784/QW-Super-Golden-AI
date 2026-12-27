@@ -323,3 +323,19 @@
 3. `torch.compile` + CUDA Graph + continuous batching / PD 分离。
 4. FP8 TensorCore kernel 接入（TransformerEngine），在 33B loss 曲线通过 `fp8_validation.py` 门禁后再谈 878B。
 5. 训练出权重后 `draft_with_mtp` 才能真正提高接受长度（当前未训练模型接受率≈首 token）。
+
+
+## 5. 2026-12-27 R24 已落地：FP4 KV cache + ZAYA 自投机
+
+按 R23 后的下一批“降本 + 能力”方向，接入 DeepSeek-V4.1 的 FP4 主 KV 存储和 ZAYA1.5-8B-Diffusion 的自投机解码参考；**默认配置不变，锁定 10T / 4060 参数与预算文件未改**。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R24-1 | **DeepSeek-V4.1 E2M1 FP4 主 KV cache** | `modeling_fusion.py::fp4_quantize/fp4_dequantize/_cache_append_fp4`；`FusionConfig.kv_cache_fp4=False, kv_fp4_group_size=16`；`KVCache(kv_fp4=..., kv_fp4_group_size=...)`；`_cache_append` 在 `_kv_fp4` 时只对 `k/v` 走 packed uint8 + 每 16 通道 FP16 scale，`idx_k`、DeltaNet/Mamba 状态保持原精度；读取时即时反量化 | 单组 4bit packed + FP16 scale 理论约 0.625 B/元素（相对 fp16 2 B 约 3.2× 存储缩减）；tiny 单测验证 `k_fp4_packed` 字节 + scale 小于同容量 fp16；`snapshot/from_snapshot` 保留紧凑存储（不复制整份反量化 k/v）；默认 `False` 时完全走原路径 |
+| R24-2 | **ZAYA1.5 式自投机解码参考** | `ported/adapters/speculative.py::ZayaSelfSpeculativeHead`（mask 嵌入 + mix + rank-256 Markov 偏置，复用目标 `lm_head`；`uses_own_kv_cache=False, extra_kv_cache_bytes()==0`）；`FusionConfig.self_speculative_block_size=0`；`FusionModel.generate_self_speculative()` 使用同套目标权重草稿 + 精确贪心验证 | tiny 单测验证自投机输出与 `model.generate`（cache/no-cache）逐 token 一致；默认关闭不建草稿头、不增加参数；生产侧可把草稿槽并入同一前向的 masked-diffusion 内核，参考模型保持可 CPU 验证的两段前向 |
+| R24-3 | **能力配置联动** | `config_capability.json` 增加 `kv_cache_fp4=true, kv_fp4_group_size=16`；`ported/recipes/r15_capability_switches.json` 增加 `fp4_kv_cache` 与 `zaya_self_speculative` 条目 | 参数量不变仍为 **10028.65B / 878.01B / 880.29B**（自投机草稿头只在 block_size>0 时按需创建，能力配置保持 0） |
+| R24-4 | **测试** | `ported/tests/test_ported.py::TestR24Fp4KvAndSelfSpec` 2 项：FP4 量化往返/紧凑 cache/snapshot/前缀缓存；自投机与贪心生成逐 token 一致、默认关闭无头 | 新增 2 项单测通过；锁定 `config.json` 参数统计仍为 10028.63B / 877.99B / 880.27B |
+
+**R24 验证**：`python3 -m unittest discover -s ported/tests -q` 97 项全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度参数、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 正常；`count_params.py config.json` → **10028.63B / 877.99B / 880.27B**，`config_capability.json` → **10028.65B / 878.01B / 880.29B**；未修改 `config.json`、`config_ollama_4060.json`、`config_4060_8g.json`、`config_hybrid_4060_16g.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。
+
+**R24 说明**：FP4 KV 参考实现优先保证可读、可测和接口一致；生产 GPU 路径可把 `fp4_quantize/fp4_dequantize` 换成 fused E2M1 内核。自投机参考在纯 PyTorch 模型里用两段前向模拟同一模型草稿+验证，保持与贪心输出严格一致，且不新增独立草稿 KV cache；后续可将草稿槽并入单次 masked-diffusion 前向。

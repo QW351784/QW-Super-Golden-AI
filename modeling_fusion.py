@@ -265,6 +265,14 @@ class FusionConfig:
     # 每组第一个 MLA 层为 KV 源层，其余层复用源层的 K/V，不再重复投影/缓存自己的 K/V；
     # 目标层仍保留自己的 Q、门控与 idx_k，参数量不变（未使用的 K/V 投影权重保留）。
     kv_share_group_size: int = 1
+    # DeepSeek-V4.1 风格 FP4 KV cache（仅推理可选，默认关闭）：
+    # 主 K/V 按 E2M1 4bit 打包存储，每 kv_fp4_group_size 个通道共享一个 FP16 scale；
+    # 读取时即时反量化，索引器 idx_k 与循环状态仍保持原精度。默认关闭保持逐位一致。
+    kv_cache_fp4: bool = False
+    kv_fp4_group_size: int = 16
+    # ZAYA1.5 式自投机解码：0 关闭；>0 时为模型创建共享 lm_head 的块草稿头，
+    # 不新增 draft KV cache，generate_self_speculative() 用同一套目标权重验证/生成。
+    self_speculative_block_size: int = 0
     # GLM-5.4 Loop Transformer：中段 [loop_start_layer, loop_end_layer) 共享权重重复执行
     # loop_passes=1 表示不循环；loop_passes=2 表示该段执行两遍（存储层数不变）
     loop_start_layer: int = -1
@@ -324,6 +332,10 @@ class FusionConfig:
             raise ValueError("index_shared_every must be >= 1")
         if self.kv_share_group_size < 1:
             raise ValueError("kv_share_group_size must be >= 1")
+        if self.kv_fp4_group_size < 1:
+            raise ValueError("kv_fp4_group_size must be >= 1")
+        if self.self_speculative_block_size < 0:
+            raise ValueError("self_speculative_block_size must be >= 0")
         if self.kv_share_group_size > 1:
             loop_configured = (0 <= self.loop_start_layer < self.loop_end_layer
                                <= self.num_hidden_layers)
@@ -441,7 +453,9 @@ class KVCache:
     - last_ids 存最近 ngram_size-1 个 token，供 Engram 做因果 n-gram 查表。
     """
 
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, kv_fp4: bool = False, kv_fp4_group_size: int = 16):
+        if int(kv_fp4_group_size) < 1:
+            raise ValueError("kv_fp4_group_size must be >= 1")
         self.layers = [dict() for _ in range(num_layers)]
         self.seen = 0
         self.last_ids = None
@@ -449,6 +463,10 @@ class KVCache:
         # 首次分配 _k_buf/_v_buf/_idx_k_buf 时按该容量预留，后续分块追加不再反复
         # 重新分配并整段复制历史 KV；默认 0 保持原有按需扩容行为。
         self.reserve_tokens = 0
+        # DeepSeek-V4.1 风格 FP4 主 KV 存储（默认关闭）：只压缩 k/v，idx_k 与
+        # DeltaNet/Mamba 状态保持原精度；attention sink 开启时在读取端补零槽。
+        self.kv_fp4 = bool(kv_fp4)
+        self.kv_fp4_group_size = int(kv_fp4_group_size)
 
     def snapshot(self) -> dict:
         """返回紧凑、独立的前缀缓存快照（只复制有效张量，不带解码缓冲区）。
@@ -464,6 +482,9 @@ class KVCache:
                 # 恢复时由 _cache_append 按需重建；只需保存有效键（k/v/idx_k/state/conv_tail）。
                 if key.startswith("_"):
                     continue
+                # FP4 模式下有效历史在 k_fp4_packed/k_fp4_scale；不再复制整份反量化 k/v。
+                if self.kv_fp4 and key in ("k", "v") and f"{key}_fp4_packed" in layer:
+                    continue
                 snap[key] = value.detach().clone() if isinstance(value, torch.Tensor) else value
             layers.append(snap)
         last_ids = self.last_ids
@@ -471,13 +492,16 @@ class KVCache:
             "layers": layers,
             "seen": int(self.seen),
             "last_ids": None if last_ids is None else last_ids.detach().clone(),
+            "kv_fp4": bool(self.kv_fp4),
+            "kv_fp4_group_size": int(self.kv_fp4_group_size),
         }
 
     @classmethod
     def from_snapshot(cls, snapshot: dict) -> "KVCache":
         """从 snapshot() 恢复一份独立可写的 KVCache（快照本身不被修改）。"""
         layers = snapshot.get("layers", [])
-        cache = cls(len(layers))
+        cache = cls(len(layers), kv_fp4=bool(snapshot.get("kv_fp4", False)),
+                    kv_fp4_group_size=int(snapshot.get("kv_fp4_group_size", 16)))
         cache.seen = int(snapshot.get("seen", 0))
         last_ids = snapshot.get("last_ids")
         cache.last_ids = None if last_ids is None else last_ids.detach().clone()
@@ -1210,6 +1234,7 @@ class MLAttention(nn.Module):
                 and window > 0 and window < t and window <= self._INFER_CHUNK_TOKENS
                 and self.use_sdpa and mask is None and reuse_sparse is None
                 and not self.kv_share_enabled
+                and not (past is not None and past.get("_kv_fp4"))
                 and (self.indexer is None or self.indexer_fast_ok)):
             return self._forward_chunked_window(
                 x, cos, sin, split_kv=False, past=past, input_norm=input_norm
@@ -1299,12 +1324,17 @@ class MLAttention(nn.Module):
 
         # KV cache：只追加历史（预留缓冲避免每步 torch.cat 拷贝），不改动任何投影/旋转计算。
         # sink 开启时在缓存缓冲区最前面预留 1 个零槽，SDPA 直接用聚合视图，避免每步复制。
-        has_cache = past is not None and "k" in past
+        fp4_cache = past is not None and bool(past.get("_kv_fp4"))
+        has_cache = past is not None and ("k" in past or "k_fp4_len" in past)
         lead = 1 if self.sink is not None else 0
         if shared_kv_target:
             k_len = k_all.shape[2]
         else:
-            if has_cache:
+            if fp4_cache:
+                # 底层存 packed uint8 + scale；这里返回的是本次读取用的反量化视图。
+                k_all = _cache_append(past, "k", k, dim=2, leading=lead)
+                v_all = _cache_append(past, "v", v, dim=2, leading=lead)
+            elif has_cache:
                 k_all = _cache_append(past, "k", k, dim=2, leading=lead)
                 v_all = _cache_append(past, "v", v, dim=2, leading=lead)
             else:
@@ -1382,7 +1412,7 @@ class MLAttention(nn.Module):
                     past["idx_k"] = self.indexer.k_proj(x)
                     # 首 token 只有 1 个可见位置，后续复用层直接沿用当前因果/窗口 mask
                     self._last_reuse_mask = keep
-        if past is not None and not shared_kv_target:
+        if past is not None and not shared_kv_target and not fp4_cache:
             past["k"] = k_all
             past["v"] = v_all
 
@@ -1559,6 +1589,101 @@ def chunked_gated_delta_rule(
     return out_all, state
 
 
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1 风格 FP4 主 KV cache（E2M1 4bit 打包 + 每 group_size 通道 FP16 scale）
+# ---------------------------------------------------------------------------
+
+_FP4_ABS_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def fp4_quantize(x: torch.Tensor, group_size: int = 16):
+    """把最后一维按 group_size 分组量化成 E2M1 4bit 并两两打包成 uint8。
+
+    返回 (packed, scale)：
+    - packed: [..., ceil(last_dim/2)] uint8，低 4 位为偶数列、高 4 位为奇数列；
+      nibble 最高位是符号位，低 3 位表示 {0,0.5,1,1.5,2,3,4,6}；
+    - scale: [..., ceil(last_dim/group_size)] float16，每组一个 E4M3 风格缩放。
+    默认 group_size=16 与 DeepSeek-V4.1 主 KV 的每 16 通道共享 scale 口径一致。
+    """
+    if group_size < 1:
+        raise ValueError("group_size must be >= 1")
+    if x.shape[-1] == 0:
+        raise ValueError("fp4_quantize requires a non-empty last dimension")
+    last = x.shape[-1]
+    pad = (-last) % group_size
+    xf = x.float()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    padded_last = last + pad
+    groups = xf.reshape(*xf.shape[:-1], padded_last // group_size, group_size)
+    # 每组最大值映射到 E2M1 最大值 6；极小值给一个下界防止除零。
+    scale = groups.abs().amax(dim=-1).clamp_min(1e-8) / 6.0
+    q = (groups / scale.unsqueeze(-1)).clamp(-6.0, 6.0)
+    mids = torch.tensor(_FP4_MIDPOINTS, device=x.device, dtype=torch.float32)
+    idx = torch.bucketize(q.abs().contiguous(), mids, right=False).clamp_(0, 7).to(torch.uint8)
+    sign = (q < 0).to(torch.uint8) << 3
+    nib = (idx | sign).reshape(*x.shape[:-1], padded_last)
+    packed = nib[..., 0::2] | (nib[..., 1::2] << 4)
+    return packed.contiguous(), scale.to(torch.float16).contiguous()
+
+
+def fp4_dequantize(packed: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype,
+                   group_size: int = 16, last_dim: Optional[int] = None) -> torch.Tensor:
+    """把 fp4_quantize 的 uint8 packed + scale 还原成指定 dtype 的浮点张量。"""
+    if group_size < 1:
+        raise ValueError("group_size must be >= 1")
+    lo = packed & 0x0F
+    hi = (packed >> 4) & 0x0F
+    nib = torch.stack([lo, hi], dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    idx = (nib & 0x07).long()
+    levels = torch.tensor(_FP4_ABS_LEVELS, device=packed.device, dtype=torch.float32)
+    mag = levels[idx]
+    sign = torch.where((nib & 0x08) != 0, -1.0, 1.0)
+    vals = mag * sign
+    vals = vals * scale.float().repeat_interleave(int(group_size), dim=-1)
+    if last_dim is not None:
+        vals = vals[..., : int(last_dim)]
+    return vals.to(dtype=dtype)
+
+
+def _cache_append_fp4(past: dict, key: str, new: torch.Tensor, dim: int = 2,
+                      slack: int = 256, group_size: int = 16) -> torch.Tensor:
+    """FP4 主 KV 的增量追加：底层只保存 packed uint8 + scale，读取时反量化整段有效历史。"""
+    if dim != 2 or new.dim() != 4:
+        raise ValueError("FP4 KV cache only supports [B,H,T,D] tensors appended on dim=2")
+    gs = int(group_size)
+    last_dim = new.shape[-1]
+    packed_key, scale_key = f"{key}_fp4_packed", f"{key}_fp4_scale"
+    len_key, cap_key = f"{key}_fp4_len", f"{key}_fp4_cap"
+    old_len = int(past.get(len_key, 0))
+    with torch.no_grad():
+        new_packed, new_scale = fp4_quantize(new.detach(), gs)
+        total = old_len + new.shape[2]
+        cap = int(past.get(cap_key, 0))
+        if cap < total:
+            reserve = int(past.get("_reserve_tokens", 0) or 0)
+            cap = max(total + max(0, int(slack)), reserve)
+            pshape = list(new_packed.shape)
+            pshape[2] = cap
+            sshape = list(new_scale.shape)
+            sshape[2] = cap
+            pbuf = new_packed.new_empty(pshape)
+            sbuf = new_scale.new_empty(sshape)
+            if old_len:
+                pbuf.narrow(2, 0, old_len).copy_(past[packed_key].narrow(2, 0, old_len))
+                sbuf.narrow(2, 0, old_len).copy_(past[scale_key].narrow(2, 0, old_len))
+            past[packed_key] = pbuf
+            past[scale_key] = sbuf
+            past[cap_key] = cap
+        past[packed_key].narrow(2, old_len, new.shape[2]).copy_(new_packed)
+        past[scale_key].narrow(2, old_len, new.shape[2]).copy_(new_scale)
+        past[len_key] = total
+        packed_view = past[packed_key].narrow(2, 0, total)
+        scale_view = past[scale_key].narrow(2, 0, total)
+        return fp4_dequantize(packed_view, scale_view, new.dtype, gs, last_dim=last_dim)
+
+
 def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256,
                   leading: int = 0) -> torch.Tensor:
     """为 KV cache 追加一段张量；容量不足时按 slack 预留缓冲，避免每步 torch.cat O(T^2) 拷贝。
@@ -1567,6 +1692,11 @@ def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int 
     value=0 key），``past[key]`` 仍只保存真实 token 的视图，聚合视图存到
     ``past[f"_{key}_aug"]``，这样解码时无需每步重新 cat 整个历史。
     """
+    if past.get("_kv_fp4") and key in ("k", "v") and dim == 2:
+        return _cache_append_fp4(
+            past, key, new, dim=dim, slack=slack,
+            group_size=int(past.get("_kv_fp4_group_size", 16) or 16),
+        )
     old = past.get(key)
     if old is None:
         past[key] = new
@@ -2784,6 +2914,15 @@ class FusionModel(nn.Module):
         self.mtp = nn.ModuleList([MTPModule(cfg) for _ in range(cfg.mtp_num_layers)])
         for m in self.mtp:                      # MTP 头与词嵌入共享，省 2×V×d 参数
             m.head.weight = self.embed_tokens.weight
+        # ZAYA1.5 自投机：可选草稿头（默认关闭）。草稿头只带 mask 嵌入 + Markov
+        # 偏置，复用目标 lm_head 与目标隐状态，不建独立 draft KV cache。
+        self.self_spec_head = None
+        if cfg.self_speculative_block_size > 0:
+            from ported.adapters.speculative import ZayaSelfSpeculativeHead
+            self.self_spec_head = ZayaSelfSpeculativeHead(
+                cfg.hidden_size, cfg.vocab_size,
+                block_size=cfg.self_speculative_block_size,
+            )
 
     def _inject(self, x, input_ids, embeds, token_id):
         if input_ids is None or embeds is None:
@@ -2836,7 +2975,8 @@ class FusionModel(nn.Module):
         effective_passes = self.cfg.loop_passes_for_thinking(level)
         schedule = self.cfg.execution_schedule(loop_passes=effective_passes)
         cache = past_key_values if past_key_values is not None else (
-            KVCache(len(schedule)) if use_cache else None
+            KVCache(len(schedule), kv_fp4=self.cfg.kv_cache_fp4,
+                    kv_fp4_group_size=self.cfg.kv_fp4_group_size) if use_cache else None
         )
         if cache is not None:
             if input_ids is None:
@@ -2878,8 +3018,14 @@ class FusionModel(nn.Module):
         for exec_idx, layer_idx in enumerate(schedule):
             layer = self.layers[layer_idx]
             layer_past = cache.layers[exec_idx] if cache is not None else None
-            if layer_past is not None and getattr(cache, "reserve_tokens", 0):
-                layer_past["_reserve_tokens"] = int(cache.reserve_tokens)
+            if layer_past is not None:
+                if getattr(cache, "reserve_tokens", 0):
+                    layer_past["_reserve_tokens"] = int(cache.reserve_tokens)
+                if getattr(cache, "kv_fp4", False):
+                    layer_past["_kv_fp4"] = True
+                    layer_past["_kv_fp4_group_size"] = int(
+                        getattr(cache, "kv_fp4_group_size", 16)
+                    )
             kv_source = None
             share_src = getattr(layer.attn, "kv_share_source_layer", None)
             if share_src is not None:
@@ -3040,7 +3186,8 @@ class FusionModel(nn.Module):
             )
             passes = self.cfg.loop_passes_for_thinking(level)
             schedule = self.cfg.execution_schedule(loop_passes=passes)
-            cache = KVCache(len(schedule)) if use_cache else None
+            cache = KVCache(len(schedule), kv_fp4=self.cfg.kv_cache_fp4,
+                            kv_fp4_group_size=self.cfg.kv_fp4_group_size) if use_cache else None
             if max_new_tokens <= 0:
                 return input_ids
             if prefill_chunk_size is not None:
@@ -3104,6 +3251,58 @@ class FusionModel(nn.Module):
                 )
                 generated.append(out["logits"][:, -1:].argmax(dim=-1))
             return torch.cat([input_ids, *generated], dim=1)
+        finally:
+            self.train(was_training)
+
+    @torch.no_grad()
+    def generate_self_speculative(self, input_ids: torch.Tensor, max_new_tokens: int = 8,
+                                  thinking_level: Optional[str] = None,
+                                  thinking_budget_tokens: Optional[int] = None):
+        """ZAYA1.5 式自投机参考生成：同一套目标权重草稿 + 精确贪心验证。
+
+        与 `generate` 的贪心结果逐 token 一致；草稿头复用目标 `lm_head` 与最后隐状态，
+        不维护独立 draft KV cache，参数只在 `self_speculative_block_size > 0` 时创建。
+        """
+        if self.self_spec_head is None:
+            raise ValueError("请设置 self_speculative_block_size > 0 并重建模型以启用自投机")
+        if input_ids.shape[0] != 1:
+            raise ValueError("generate_self_speculative 目前只支持 batch_size=1")
+        max_new_tokens = int(max_new_tokens)
+        if max_new_tokens <= 0:
+            return input_ids
+        was_training = self.training
+        self.eval()
+        try:
+            from ported.adapters.speculative import speculative_verify
+            level = normalize_thinking_level(
+                self.cfg.thinking_level if thinking_level is None else thinking_level
+            )
+            block = int(self.cfg.self_speculative_block_size)
+            L0 = input_ids.shape[1]
+            ids = input_ids
+            while ids.shape[1] - L0 < max_new_tokens:
+                remaining = max_new_tokens - (ids.shape[1] - L0)
+                k = min(block, remaining)
+                out = self.forward(
+                    input_ids=ids, thinking_level=level,
+                    thinking_budget_tokens=thinking_budget_tokens, logits_to_keep=1,
+                )
+                anchor_hidden = out["hidden_states"][:, -1:]
+                anchor_ids = ids[:, -1]
+                draft_logits = self.self_spec_head(
+                    anchor_hidden, anchor_ids, self.lm_head
+                )[:, :k]
+                draft = draft_logits.argmax(dim=-1)
+                full = torch.cat([ids, draft], dim=1)
+                target_logits = self.forward(
+                    input_ids=full, thinking_level=level,
+                    thinking_budget_tokens=thinking_budget_tokens,
+                )["logits"][:, ids.shape[1] - 1: ids.shape[1] + k, :]
+                acc, _ = speculative_verify(target_logits, draft)
+                take = acc[0][:remaining]
+                next_ids = torch.tensor([take], device=ids.device, dtype=ids.dtype)
+                ids = torch.cat([ids, next_ids], dim=1)
+            return ids[:, : L0 + max_new_tokens]
         finally:
             self.train(was_training)
 

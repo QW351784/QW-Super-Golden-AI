@@ -1,5 +1,5 @@
 {
-  "title": "R15–R23 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考 + 跨层 KV 复用",
+  "title": "R15–R24 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考 + 跨层 KV 复用 + FP4 KV + ZAYA 自投机",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -67,7 +67,24 @@
       "status": "implemented_optional_r23",
       "source": "DeepSeek-V4.1-Flash-1214 cross-layer KV reuse",
       "note": "MLA 层每 N 层一组：组内首个 MLA 层为 KV 源层，其余层复用其 K/V（跳过多余 kv_a/kv_b/k_norm/K-RoPE 与自建 K/V cache），仍保留自己的 Q/gate/idx_k；默认 1 关闭；与 Loop 段配合时共享组不得跨越 loop 边界；不新增参数，能力配置 group=2 省 12/24 层 MLA K/V cache"
+    },
+    "fp4_kv_cache": {
+      "config": {
+        "kv_cache_fp4": true,
+        "kv_fp4_group_size": 16
+      },
+      "status": "implemented_optional_r24",
+      "source": "DeepSeek-V4.1-Flash FP4 KV cache (E2M1 4bit + per-16-channel FP16 scale)",
+      "note": "仅推理可选：主 K/V 以 4bit packed uint8 + 每16通道 FP16 scale 存储、读取时反量化；idx_k/循环状态保持原精度；默认 false 关闭保持逐位一致，不增参数"
+    },
+    "zaya_self_speculative": {
+      "config": {
+        "self_speculative_block_size": 7
+      },
+      "status": "implemented_optional_r24",
+      "source": "ZAYA1.5-8B-Diffusion single-forward self-speculative (Apache-2.0)",
+      "note": "共享目标 lm_head 与隐状态的块草稿头，markov_rank=256；不建独立 draft KV cache；generate_self_speculative() 精确贪心验证，输出与 greedy generate 一致；默认 0 关闭不增参数"
     }
   },
-  "ready_config": "config_capability.json（启用 mHC/音频 patch/候选块/五档思考 Loop/跨层 KV 复用的 10T 能力实验配置；锁定 config.json 不变）"
+  "ready_config": "config_capability.json（启用 mHC/音频 patch/候选块/五档思考 Loop/跨层 KV 复用/FP4 KV 的 10T 能力实验配置；自投机草稿头默认 0 关闭；锁定 config.json 不变）"
 }

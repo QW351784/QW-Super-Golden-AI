@@ -432,6 +432,62 @@ class DSparkMultiLayerDrafter(nn.Module):
         return {"logits": logits, "confidence": confidence}
 
 
+class ZayaSelfSpeculativeHead(nn.Module):
+    """ZAYA1.5-8B-Diffusion 式自投机草稿头（参考实现，不复制上游权重）。
+
+    与 ZAYA1.5 一致：不建独立 draft 模型/KV cache，草稿头只学 mask 查询的隐状态
+    变换与 rank-256 Markov 偏置，词表投影共享目标模型的 `lm_head`；目标模型用
+    同一次验证前向精确检查草稿。`extra_kv_cache_bytes()` 恒为 0。
+    """
+
+    uses_own_kv_cache = False
+
+    def __init__(self, hidden_size: int, vocab_size: int, block_size: int = 7,
+                 markov_rank: int = 256):
+        super().__init__()
+        if int(block_size) < 1:
+            raise ValueError("block_size must be >= 1")
+        self.hidden_size = int(hidden_size)
+        self.vocab_size = int(vocab_size)
+        self.block_size = int(block_size)
+        self.mask_embed = nn.Parameter(torch.zeros(1, self.block_size, self.hidden_size))
+        nn.init.trunc_normal_(self.mask_embed, std=0.02)
+        self.mix = nn.Linear(self.hidden_size * 2, self.hidden_size, bias=False)
+        self.norm = _RMSNorm(self.hidden_size)
+        # 与 ZAYA1.5 同结构的 rank-256 Markov 偏置头（小模型可按 hidden_size 缩放）
+        self.markov = DSparkMarkovHead(self.vocab_size, int(markov_rank))
+
+    @staticmethod
+    def extra_kv_cache_bytes() -> int:
+        return 0
+
+    def forward(self, anchor_hidden: torch.Tensor, anchor_ids: torch.Tensor,
+                lm_head: nn.Linear, block_size: int | None = None) -> torch.Tensor:
+        """从锚点隐状态并行草稿 K 个 token，返回 [B,K,V] logits。
+
+        anchor_hidden: [B,1,D] 或 [B,D]；anchor_ids: [B]；lm_head: 目标模型 lm_head。
+        """
+        if anchor_hidden.dim() == 2:
+            anchor_hidden = anchor_hidden.unsqueeze(1)
+        if anchor_hidden.dim() != 3:
+            raise ValueError("anchor_hidden must be [B,1,D] or [B,D]")
+        b, one, d = anchor_hidden.shape
+        if one != 1 or d != self.hidden_size:
+            raise ValueError("anchor_hidden shape mismatch")
+        anchor_ids = torch.as_tensor(anchor_ids, device=anchor_hidden.device).reshape(-1)
+        if anchor_ids.shape[0] != b:
+            raise ValueError("anchor_ids must be [B]")
+        k = self.block_size if block_size is None else int(block_size)
+        if k < 1 or k > self.block_size:
+            raise ValueError(f"block_size must be in [1, {self.block_size}]")
+        base = anchor_hidden.expand(b, k, self.hidden_size)
+        mask = self.mask_embed[:, :k].expand(b, -1, -1)
+        h = self.norm(self.mix(torch.cat([base, mask], dim=-1)))
+        prev_ids = anchor_ids.unsqueeze(1).expand(b, k)
+        markov_bias, _ = self.markov(prev_ids)
+        return lm_head(h) + markov_bias
+
+
 def dflash2_verify_budget(batch_size: int, schedules=None) -> int:
     """Muse Glimmer 1.5 / DFlash2 的按批大小自适应验证预算（vLLM 口径）。
 
