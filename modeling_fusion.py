@@ -23,6 +23,51 @@ import torch.nn.functional as F
 
 
 # ---------------------------------------------------------------------------
+# 五档深度思考（与客户端 低 / 中 / 高 / 极高 / 最高 五档一一对应）
+# ---------------------------------------------------------------------------
+
+THINKING_LEVELS = ("低", "中", "高", "极高", "最高")
+THINKING_LEVEL_ALIASES = {
+    "low": "低", "min": "低",
+    "medium": "中", "mid": "中",
+    "high": "高",
+    "xhigh": "极高", "very_high": "极高", "very-high": "极高", "extreme": "极高",
+    "max": "最高", "maximum": "最高", "highest": "最高",
+}
+# loop_passes 是“至少执行的循环遍数”（不降低配置已有的 loop_passes）；
+# thinking_budget_tokens 是给推理/服务层的思考 token 预算口径。
+THINKING_LEVEL_SPECS = {
+    "低": {"rank": 1, "loop_passes": 1, "thinking_budget_tokens": 1024},
+    "中": {"rank": 2, "loop_passes": 2, "thinking_budget_tokens": 4096},
+    "高": {"rank": 3, "loop_passes": 3, "thinking_budget_tokens": 16384},
+    "极高": {"rank": 4, "loop_passes": 4, "thinking_budget_tokens": 32768},
+    "最高": {"rank": 5, "loop_passes": 5, "thinking_budget_tokens": 65536},
+}
+
+
+def normalize_thinking_level(level: str) -> str:
+    """把中文五档或 low/medium/high/xhigh/max 别名归一化为中文档位名。"""
+    if isinstance(level, str):
+        key = level.strip()
+        if key in THINKING_LEVEL_SPECS:
+            return key
+        alias = THINKING_LEVEL_ALIASES.get(key.lower())
+        if alias is not None:
+            return alias
+    raise ValueError(
+        f"thinking_level 必须是 {THINKING_LEVELS} 之一，或 low/medium/high/xhigh/max"
+    )
+
+
+def thinking_level_spec(level: str) -> dict:
+    """返回某档思考能力的 rank / loop_passes / thinking_budget_tokens 副本。"""
+    key = normalize_thinking_level(level)
+    spec = dict(THINKING_LEVEL_SPECS[key])
+    spec["level"] = key
+    return spec
+
+
+# ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 
@@ -221,6 +266,8 @@ class FusionConfig:
     loop_start_layer: int = -1
     loop_end_layer: int = -1
     loop_passes: int = 1
+    # 五档深度思考：低 / 中 / 高 / 极高 / 最高；默认“中”，运行时可由 forward/generate 覆盖
+    thinking_level: str = "中"
     attention_sink: bool = True
     head_wise_gate: bool = True
     partial_rotary_factor: float = 0.333
@@ -268,6 +315,7 @@ class FusionConfig:
         if self.loop_passes > 1:
             if not (0 <= self.loop_start_layer < self.loop_end_layer <= self.num_hidden_layers):
                 raise ValueError("loop layers must satisfy 0 <= start < end <= num_hidden_layers")
+        self.thinking_level = normalize_thinking_level(self.thinking_level)
         if self.index_shared_every < 1:
             raise ValueError("index_shared_every must be >= 1")
         if self.layer_windows is not None and len(self.layer_windows) != self.num_hidden_layers:
@@ -307,15 +355,31 @@ class FusionConfig:
             return int(self.layer_windows[layer_idx])
         return int(self.swa_window if self.attn_types[layer_idx] == "swa" else self.sliding_window)
 
-    def execution_schedule(self) -> List[int]:
+    def thinking_spec(self, level: Optional[str] = None) -> dict:
+        """返回当前/指定思考档位的 rank、loop_passes 与 thinking_budget_tokens。"""
+        return thinking_level_spec(self.thinking_level if level is None else level)
+
+    def loop_passes_for_thinking(self, level: Optional[str] = None) -> int:
+        """思考档位只提升中段循环遍数（至少执行档位对应遍数），不降低配置值。"""
+        if not (0 <= self.loop_start_layer < self.loop_end_layer <= self.num_hidden_layers):
+            return int(self.loop_passes)
+        spec = self.thinking_spec(level)
+        return max(int(self.loop_passes), int(spec["loop_passes"]))
+
+    def execution_schedule(self, loop_passes: Optional[int] = None) -> List[int]:
         """返回一次前向实际执行的层号序列；Loop Transformer 只重复执行中段权重。"""
         n = self.num_hidden_layers
-        if self.loop_passes == 1:
+        passes = int(self.loop_passes if loop_passes is None else loop_passes)
+        if passes < 1:
+            raise ValueError("loop_passes must be >= 1")
+        if passes == 1:
             return list(range(n))
         start, end = self.loop_start_layer, self.loop_end_layer
+        if not (0 <= start < end <= n):
+            raise ValueError("loop layers must satisfy 0 <= start < end <= num_hidden_layers")
         return (
             list(range(0, start))
-            + list(range(start, end)) * self.loop_passes
+            + list(range(start, end)) * passes
             + list(range(end, n))
         )
 
@@ -2486,16 +2550,33 @@ class FusionModel(nn.Module):
         use_cache: bool = False,
         past_key_values: Optional[KVCache] = None,
         position_ids: Optional[torch.Tensor] = None,
+        thinking_level: Optional[str] = None,
+        thinking_budget_tokens: Optional[int] = None,
         **kwargs,
     ):
+        level = normalize_thinking_level(
+            self.cfg.thinking_level if thinking_level is None else thinking_level
+        )
+        spec = self.cfg.thinking_spec(level)
+        budget = int(spec["thinking_budget_tokens"] if thinking_budget_tokens is None
+                     else thinking_budget_tokens)
+        if budget < 0:
+            raise ValueError("thinking_budget_tokens must be >= 0")
+        effective_passes = self.cfg.loop_passes_for_thinking(level)
+        schedule = self.cfg.execution_schedule(loop_passes=effective_passes)
         cache = past_key_values if past_key_values is not None else (
-            KVCache(len(self.cfg.execution_schedule())) if use_cache else None
+            KVCache(len(schedule)) if use_cache else None
         )
         if cache is not None:
             if input_ids is None:
                 raise ValueError("KV cache 增量解码需要 input_ids")
             if pixel_values is not None or audio_values is not None:
                 raise ValueError("KV cache 增量解码暂不支持与多模态输入同用")
+            if len(cache.layers) != len(schedule):
+                raise ValueError(
+                    "KV cache 层数与当前 thinking_level 的执行调度不一致；"
+                    "预填充与增量解码需使用同一 thinking_level"
+                )
         caller_embeds = inputs_embeds is not None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -2517,7 +2598,6 @@ class FusionModel(nn.Module):
             pos = position_ids
         cos, sin = self.rotary(pos)
         past_ids = cache.last_ids if (cache is not None and seen > 0) else None
-        schedule = self.cfg.execution_schedule()
         streams = self.streams.init(x)
         loop_prev = {}
         loop_reuse_cache = {}
@@ -2598,7 +2678,14 @@ class FusionModel(nn.Module):
                         ignore_index=-100,
                     )
 
-        out = {"logits": logits, "hidden_states": hidden, "mtp_logits": mtp_logits}
+        out = {
+            "logits": logits,
+            "hidden_states": hidden,
+            "mtp_logits": mtp_logits,
+            "thinking_level": level,
+            "thinking_budget_tokens": budget,
+            "loop_passes": effective_passes,
+        }
         if cache is not None:
             out["past_key_values"] = cache
         if labels is not None:
@@ -2615,16 +2702,28 @@ class FusionModel(nn.Module):
         return out
 
     @torch.no_grad()
-    def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 8, use_cache: bool = True):
-        """贪心生成；use_cache=True 走 KVCache 增量解码，False 每步全量重算（用于等价对照）。"""
+    def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 8, use_cache: bool = True,
+                 thinking_level: Optional[str] = None, thinking_budget_tokens: Optional[int] = None):
+        """贪心生成；use_cache=True 走 KVCache 增量解码，False 每步全量重算（用于等价对照）。
+
+        thinking_level 控制五档深度思考（低/中/高/极高/最高），会贯穿每一步增量解码。
+        """
         was_training = self.training
         self.eval()
         try:
+            level = normalize_thinking_level(
+                self.cfg.thinking_level if thinking_level is None else thinking_level
+            )
+            passes = self.cfg.loop_passes_for_thinking(level)
+            schedule = self.cfg.execution_schedule(loop_passes=passes)
             ids = input_ids
-            cache = KVCache(len(self.cfg.execution_schedule())) if use_cache else None
+            cache = KVCache(len(schedule)) if use_cache else None
             for _ in range(max_new_tokens):
                 step_ids = ids if (cache is None or cache.seen == 0) else ids[:, -1:]
-                out = self.forward(input_ids=step_ids, past_key_values=cache, use_cache=use_cache)
+                out = self.forward(
+                    input_ids=step_ids, past_key_values=cache, use_cache=use_cache,
+                    thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                )
                 nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
                 ids = torch.cat([ids, nxt], dim=1)
             return ids

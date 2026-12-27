@@ -78,6 +78,18 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R17 五档深度思考调节（低 / 中 / 高 / 极高 / 最高）
+
+> 按客户端五档菜单实现 **低、中、高、极高、最高** 五档深度思考，支持中文档位名及 `low/medium/high/xhigh/max` 别名。默认档位为 **中**；默认锁定配置不启用 Loop 段，因此默认 tiny/锁定配置的输出不受影响；在 `config_capability.json` 中启用中段 Loop 后，档位会实际改变推理计算深度。
+
+| # | 项 | 落点 | 五档映射与行为 |
+|---|---|---|---|
+| R17-1 | **五档思考常量与归一化** | `modeling_fusion.py` 新增 `THINKING_LEVELS=("低","中","高","极高","最高")`、`THINKING_LEVEL_ALIASES`、`THINKING_LEVEL_SPECS`、`normalize_thinking_level()`、`thinking_level_spec()` | 档位 rank 1–5，`loop_passes`（至少执行遍数）1/2/3/4/5，`thinking_budget_tokens` 1024/4096/16384/32768/65536；中文或英文别名均可解析，非法档位抛出 `ValueError` |
+| R17-2 | **配置与运行时调度** | `FusionConfig.thinking_level="中"`；`thinking_spec()`、`loop_passes_for_thinking()`；`execution_schedule(loop_passes=...)`；`FusionModel.forward(..., thinking_level=None, thinking_budget_tokens=None)` 与 `generate(..., thinking_level=None, thinking_budget_tokens=None)` | 中段 Loop 已配置时，档位只提升循环遍数不降低配置值：低=1 遍、中=2、高=3、极高=4、最高=5；输出附带 `thinking_level / thinking_budget_tokens / loop_passes` 元数据；`generate` 每步增量解码沿用同一档位；预填充和解码换档导致 KV cache 长度不匹配时明确抛出 `ValueError` |
+| R17-3 | **能力配置联动** | `config_capability.json` 增加 `loop_start_layer=32, loop_end_layer=64, loop_passes=1, loop_reuse_index=true, thinking_level="中"`（不增参数；锁定 `config.json` / 4060 配置未改） | 能力配置默认“中”=中段 32 层执行 2 遍；传 `thinking_level="最高"` 时中段执行 5 遍；`thinking_budget_tokens` 可作为服务层/思考 token 配方预算口径 |
+
+**R17 验证**：82 项单测全部通过（新增 2 项：五档常量/别名/预算单调性、五档 Loop 调度/前向/反向/`generate`/KV cache 换档报错）；锁定 `config.json` 默认 tiny logits 与 R16 对照误差 **0.0**；`config_capability.json` 参数量仍为 **10028.65B**，纯文本激活 **878.01B**，含多模态 **880.29B**；`test_forward.py`、`bench_fast_paths.py` 正常。五档定义与示例已写入 `ported/recipes/r15_capability_switches.json`。
+
 ## 4. 2026-12-27 R16 能力增强（CSA2 两级候选块索引 + 10T 能力实验配置启用）
 
 > 在 R15 可选能力开关基础上，补齐 `ACCELERATION.md` 里 CSA2 的 candidate block 项，并提供独立的 10T 能力实验配置 `config_capability.json`（不改锁定 `config.json` / 4060 配置 / 预算文件）。`config_capability.json` 启用 R15 的 mHC 4 流、音频 4 帧 patch，以及 R16 的候选块索引；默认配置仍保持原参数量与输出。

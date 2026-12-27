@@ -1,5 +1,5 @@
 {
-  "title": "R15/R16 可选能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 两级候选块索引",
+  "title": "R15–R17 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -30,6 +30,35 @@
       "status": "implemented_optional_r16",
       "source": "DeepSeek-V4.1-Flash CSA2 two-level sparse attention candidate block",
       "note": "先按块内最大分选 top-k 候选块，再在候选块内选 index_topk 个 token；默认 0 关闭，需成对设置"
+    },
+    "thinking_level_5": {
+      "config": {
+        "thinking_level": "中"
+      },
+      "levels": [
+        "低",
+        "中",
+        "高",
+        "极高",
+        "最高"
+      ],
+      "aliases": {
+        "low": "低",
+        "medium": "中",
+        "high": "高",
+        "xhigh": "极高",
+        "max": "最高"
+      },
+      "specs": {
+        "低": 1,
+        "中": 2,
+        "高": 3,
+        "极高": 4,
+        "最高": 5
+      },
+      "status": "implemented_runtime_r17",
+      "source": "客户端五档深度思考菜单（低/中/高/极高/最高）",
+      "note": "配合 loop_start_layer/loop_end_layer 的 Loop Transformer 生效：档位提升中段循环遍数（不降低配置 loop_passes）；thinking_budget_tokens 提供 token 预算口径；forward/generate 可逐次传 thinking_level"
     }
   },
   "ready_config": "config_capability.json（启用全部三个能力开关的 10T 能力实验配置；锁定 config.json 不变）"

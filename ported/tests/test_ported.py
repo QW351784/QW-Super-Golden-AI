@@ -12,11 +12,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeling_fusion import (
+    THINKING_LEVELS,
     AudioConfig,
     AudioEncoder,
     DSIndexer,
     FusionConfig,
     FusionModel,
+    normalize_thinking_level,
+    thinking_level_spec,
     audit_embedding_rows,
     gemma4_attn_pattern,
     gemma4_layer_windows,
@@ -726,6 +729,65 @@ class TestCapabilityR16(unittest.TestCase):
         self.assertGreater(a1, a0)
         self.assertGreater(aa1, aa0)
         self.assertEqual(t1 - t0, 19924480)
+
+
+class TestThinkingLevelR17(unittest.TestCase):
+    def test_five_thinking_levels_and_aliases(self):
+        self.assertEqual(THINKING_LEVELS, ("低", "中", "高", "极高", "最高"))
+        for raw, want in [("low", "低"), ("medium", "中"), ("high", "高"),
+                          ("xhigh", "极高"), ("max", "最高"), ("最高", "最高")]:
+            self.assertEqual(normalize_thinking_level(raw), want)
+            self.assertEqual(thinking_level_spec(raw)["level"], want)
+        ranks = [thinking_level_spec(x)["rank"] for x in THINKING_LEVELS]
+        budgets = [thinking_level_spec(x)["thinking_budget_tokens"] for x in THINKING_LEVELS]
+        self.assertEqual(ranks, [1, 2, 3, 4, 5])
+        self.assertEqual(budgets, sorted(budgets))
+        self.assertEqual(len(set(budgets)), 5)
+        with self.assertRaises(ValueError):
+            normalize_thinking_level("超高")
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        self.assertEqual(cfg.thinking_level, "中")
+        self.assertEqual(cfg.thinking_spec()["loop_passes"], 2)
+
+    def test_thinking_level_controls_loop_schedule_forward_and_generate(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.loop_start_layer = 1
+        cfg.loop_end_layer = 3
+        cfg.loop_passes = 1
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 5))
+        expected = {"低": 4, "中": 6, "高": 8, "极高": 10, "最高": 12}
+        for level, schedule_len in expected.items():
+            sched = cfg.execution_schedule(loop_passes=cfg.loop_passes_for_thinking(level))
+            self.assertEqual(len(sched), schedule_len)
+            calls = []
+            h = model.layers[1].register_forward_hook(lambda m, i, o: calls.append(1))
+            with torch.no_grad():
+                out = model(input_ids=ids, thinking_level=level)
+            h.remove()
+            self.assertEqual(len(calls), cfg.thinking_spec(level)["loop_passes"])
+            self.assertEqual(out["thinking_level"], level)
+            self.assertEqual(out["loop_passes"], cfg.thinking_spec(level)["loop_passes"])
+            self.assertEqual(out["thinking_budget_tokens"], cfg.thinking_spec(level)["thinking_budget_tokens"])
+            self.assertEqual(tuple(out["logits"].shape), (1, 5, cfg.vocab_size))
+        # 训练/反向也能穿过循环调度
+        out = model(input_ids=ids, labels=ids, thinking_level="高")
+        self.assertTrue(torch.isfinite(out["loss"]))
+        out["loss"].backward()
+        # generate 与 KV cache 使用同一档位；换档导致 cache 长度不一致会明确报错
+        with torch.no_grad():
+            g = model.generate(ids, max_new_tokens=2, use_cache=True, thinking_level="高")
+            self.assertEqual(g.shape[1], ids.shape[1] + 2)
+            cache = model(input_ids=ids[:, :3], use_cache=True, thinking_level="高")["past_key_values"]
+            model(input_ids=ids[:, 3:4], past_key_values=cache, thinking_level="高")
+            with self.assertRaises(ValueError):
+                model(input_ids=ids[:, 3:4], past_key_values=cache, thinking_level="低")
+        with self.assertRaises(ValueError):
+            FusionConfig(thinking_level="不存在")
+        cap = FusionConfig.from_json(str(ROOT / "config_capability.json"))
+        self.assertEqual(cap.thinking_level, "中")
+        self.assertEqual(cap.loop_passes_for_thinking("最高"), 5)
+        self.assertEqual(cap.loop_passes_for_thinking("低"), 1)
 
 
 if __name__ == "__main__":

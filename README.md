@@ -71,6 +71,8 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 2026-12-27 R16 能力启用（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：补齐 **CSA2 风格两级候选块稀疏索引**（`index_candidate_block_size=8, index_candidate_topk_blocks=2048`），并提供 10T 能力实验配置 `config_capability.json`（同时启用 mHC 4 流、音频 4 帧 patch、候选块索引；10028.65B 总参 / 878.01B 纯文本激活）。锁定 `config.json` 仍为 10028.63B / 877.99B，4060 配置与预算不变。
 
+2026-12-27 R17 五档深度思考（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：支持 **低 / 中 / 高 / 极高 / 最高** 五档，`FusionModel.forward(..., thinking_level=...)` 与 `generate(..., thinking_level=...)` 可按次切换；档位通过 Loop Transformer 中段循环遍数 1–5 生效，并提供 1024/4096/16384/32768/65536 的 `thinking_budget_tokens` 口径。`config_capability.json` 已联动启用中段 Loop（32–64 层，loop_reuse_index），默认档位“中”。
+
 2026-12-26 R2 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)）：**Ling-3.3-flash** 7:1 KDA/CSA 配比 helper 与 DSpark 多层隐状态草稿器（`DSparkMultiLayerDrafter`）、**GLM-5.4** 循环索引复用（`loop_reuse_index`）与渐进门控（`loop_progressive_gate`）、**GroupClip** 解耦梯度裁剪（`group_clip_grad_norm_`，支持 `--group-clip`）、QSA 无 mask 快速路径；默认全部关闭，不改锁定 4060 参数。
 
 2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。
