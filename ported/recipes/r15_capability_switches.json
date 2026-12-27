@@ -1,0 +1,26 @@
+{
+  "title": "R15 可选能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩",
+  "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
+  "options": {
+    "mhc_manifold_residual_streams": {
+      "config": {
+        "num_residual_streams": 4,
+        "hc_sinkhorn_iters": 20,
+        "hc_eps": 1e-06
+      },
+      "status": "implemented_optional",
+      "source": "DeepSeek-V4.1-Flash Hyper-Connections / GLM-5.3 mHC",
+      "note": "S>1 时新增每层 mix 投影（4x4），读取系数经 Sinkhorn 双随机约束；默认 hc_sinkhorn_iters=0 保持普通门控残差"
+    },
+    "audio_4_frame_patch": {
+      "config": {
+        "audio_config": {
+          "patch_frames": 4
+        }
+      },
+      "status": "implemented_optional",
+      "source": "MiMo-V2.6 audio patch encoder (25Hz -> 6.25Hz, four frames per patch)",
+      "note": "25Hz 音频特征按 4 帧拼 patch 后线性压缩，序列缩短 4 倍；默认 patch_frames=1 不增参数"
+    }
+  }
+}

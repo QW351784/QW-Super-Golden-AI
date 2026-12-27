@@ -12,6 +12,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeling_fusion import (
+    AudioConfig,
+    AudioEncoder,
     DSIndexer,
     FusionConfig,
     FusionModel,
@@ -619,6 +621,62 @@ class TestOpenModelMechanisms(unittest.TestCase):
         agg = swarm.aggregate(tag="round-1")
         self.assertEqual(len(agg), 2)
         self.assertTrue(all(x["votes"] >= 1 for x in agg))
+
+
+class TestCapabilityR15(unittest.TestCase):
+    def test_mhc_manifold_constrained_streams(self):
+        base_cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        base = FusionModel(base_cfg)
+        base_params = sum(p.numel() for p in base.parameters())
+
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_residual_streams = 4
+        cfg.hc_sinkhorn_iters = 20
+        model = FusionModel(cfg)
+        self.assertGreater(sum(p.numel() for p in model.parameters()), base_params)
+        self.assertTrue(model.streams.hc_enabled)
+        ids = torch.randint(0, cfg.vocab_size, (2, 6))
+        out = model(input_ids=ids, labels=ids)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        self.assertEqual(tuple(out["logits"].shape), (2, 6, cfg.vocab_size))
+        # 混合矩阵每行/每列近似求和为 1（Sinkhorn 双随机约束），且非负
+        x = torch.randn(2, 6, cfg.hidden_size, requires_grad=True)
+        streams = model.streams.init(x)
+        ref = streams.mean(dim=0)
+        mat = model.streams.hc_matrix(0, ref)
+        self.assertEqual(tuple(mat.shape), (2, 6, 4, 4))
+        self.assertGreaterEqual(float(mat.min()), 0.0)
+        self.assertTrue(torch.allclose(mat.sum(-1), torch.ones_like(mat.sum(-1)), atol=1e-4))
+        self.assertTrue(torch.allclose(mat.sum(-2), torch.ones_like(mat.sum(-2)), atol=1e-4))
+        read = model.streams.read(streams, 0)
+        self.assertEqual(tuple(read.shape), (2, 6, cfg.hidden_size))
+        read.sum().backward()
+        self.assertIsNotNone(model.streams.mix[0].weight.grad)
+        # 默认关闭时行为/参数数不变
+        self.assertFalse(base.streams.hc_enabled)
+        self.assertEqual(base_params, sum(p.numel() for p in base.parameters()))
+
+    def test_audio_temporal_patch_compression(self):
+        default_cfg = AudioConfig(mel_bins=16, hidden_size=32, num_hidden_layers=1,
+                                  num_attention_heads=4, intermediate_size=64, num_codebooks=2)
+        default_enc = AudioEncoder(default_cfg, out_dim=64)
+        self.assertIsNone(default_enc.patch_proj)
+        mel = torch.randn(2, 16, 40)
+        default_out = default_enc(mel)
+        self.assertEqual(tuple(default_out.shape), (2, 10, 64))
+
+        cfg = AudioConfig(mel_bins=16, hidden_size=32, num_hidden_layers=1,
+                          num_attention_heads=4, intermediate_size=64, num_codebooks=2,
+                          patch_frames=4)
+        enc = AudioEncoder(cfg, out_dim=64)
+        self.assertIsNotNone(enc.patch_proj)
+        out = enc(mel)
+        # 40 mel 帧经两次 stride-2 卷积到 10 帧，再 4 帧一 patch，向上取整为 3 个 token
+        self.assertEqual(tuple(out.shape), (2, 3, 64))
+        out.sum().backward()
+        self.assertIsNotNone(enc.patch_proj.weight.grad)
+        with self.assertRaises(ValueError):
+            AudioConfig(patch_frames=0)
 
 
 if __name__ == "__main__":

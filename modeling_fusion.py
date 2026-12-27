@@ -142,6 +142,12 @@ class AudioConfig:
     conv_kernel: int = 3
     subsample: int = 4          # 24kHz / hop240 = 100 帧/秒 -> /4 = 25 token/秒
     num_codebooks: int = 20
+    # MiMo-V2.6 音频 patch encoder：4 帧合成 1 个 patch（25Hz -> 6.25Hz），默认 1 关闭
+    patch_frames: int = 1
+
+    def __post_init__(self):
+        if self.patch_frames < 1:
+            raise ValueError("patch_frames must be >= 1")
 
 
 @dataclass
@@ -173,6 +179,9 @@ class FusionConfig:
     qsa_block_topk: int = 0
     # Qwen4-35B-A3B：4 条残差流 + 门控残差连接（1 表示关闭，保持标准残差）
     num_residual_streams: int = 1
+    # DeepSeek-V4.1 / GLM-5.3 mHC：多流读取时用 Sinkhorn 约束的动态混合矩阵（0 表示沿用普通门控残差）
+    hc_sinkhorn_iters: int = 0
+    hc_eps: float = 1e-6
     # Qwen4-35B-A3B：PLE 每层 n-gram 嵌入（0 关闭；ple_layers 指定层号）
     ple_vocab_size: int = 0
     ple_dim: int = 128
@@ -261,6 +270,10 @@ class FusionConfig:
             raise ValueError("layer_windows length must equal num_hidden_layers")
         if self.num_residual_streams < 1:
             raise ValueError("num_residual_streams must be >= 1")
+        if self.hc_sinkhorn_iters < 0:
+            raise ValueError("hc_sinkhorn_iters must be >= 0")
+        if self.hc_eps <= 0:
+            raise ValueError("hc_eps must be > 0")
         if self.qsa_block_topk > 0 and self.qsa_block_size < 2:
             raise ValueError("qsa_block_size must be >= 2 when qsa_block_topk > 0")
         if self.ple_vocab_size > 0:
@@ -2255,12 +2268,25 @@ class AudioEncoder(nn.Module):
                 intermediate_size=cfg.intermediate_size,
             )) for _ in range(cfg.num_hidden_layers)
         ])
+        self.patch_frames = int(cfg.patch_frames)
+        self.patch_proj = (
+            nn.Linear(cfg.hidden_size * self.patch_frames, cfg.hidden_size, bias=False)
+            if self.patch_frames > 1 else None
+        )
         self.norm = RMSNorm(cfg.hidden_size, 1e-6)
         self.proj = nn.Linear(cfg.hidden_size, out_dim, bias=False)
 
     def forward(self, mel):
         x = F.gelu(self.conv1(mel))
         x = F.gelu(self.conv2(x)).transpose(1, 2)
+        if self.patch_frames > 1:
+            # MiMo-V2.6：连续 patch_frames 帧拼成一个 patch 后线性压缩（4 帧时 25Hz -> 6.25Hz）
+            b, t, h = x.shape
+            pad = (self.patch_frames - t % self.patch_frames) % self.patch_frames
+            if pad:
+                x = F.pad(x, (0, 0, 0, pad))
+            x = x.reshape(b, (t + pad) // self.patch_frames, h * self.patch_frames)
+            x = self.patch_proj(x)
         for blk in self.blocks:
             x = blk(x)
         return self.proj(self.norm(x))
@@ -2281,11 +2307,41 @@ class GatedResidualStreams(nn.Module):
         super().__init__()
         self.num_streams = int(cfg.num_residual_streams)
         self.enabled = self.num_streams > 1
+        self.hc_sinkhorn_iters = int(cfg.hc_sinkhorn_iters) if self.enabled else 0
+        self.hc_eps = float(cfg.hc_eps)
+        self.hc_enabled = self.enabled and self.hc_sinkhorn_iters > 0
         if self.enabled:
             self.gates = nn.ModuleList([
                 nn.Linear(cfg.hidden_size, self.num_streams, bias=False)
                 for _ in range(cfg.num_hidden_layers)
             ])
+        if self.hc_enabled:
+            # 动态 Hyper-Connections 读取混合矩阵：S×S 行随机初始化后做 Sinkhorn 双随机约束。
+            self.mix = nn.ModuleList([
+                nn.Linear(cfg.hidden_size, self.num_streams * self.num_streams, bias=True)
+                for _ in range(cfg.num_hidden_layers)
+            ])
+            for m in self.mix:
+                with torch.no_grad():
+                    nn.init.zeros_(m.weight)
+                    bias = torch.full_like(m.bias, -3.0)
+                    bias.view(self.num_streams, self.num_streams).diagonal().fill_(3.0)
+                    m.bias.copy_(bias)
+
+    def _sinkhorn(self, m: torch.Tensor) -> torch.Tensor:
+        """对最后一维 [..., S, S] 的非负矩阵交替行/列归一化，近似双随机。"""
+        for _ in range(self.hc_sinkhorn_iters):
+            m = m / (m.sum(dim=-1, keepdim=True) + self.hc_eps)
+            m = m / (m.sum(dim=-2, keepdim=True) + self.hc_eps)
+        return m
+
+    def hc_matrix(self, layer_idx: int, ref: torch.Tensor) -> torch.Tensor:
+        """返回 [B,T,S,S] 的流形约束混合矩阵；仅在 hc_sinkhorn_iters > 0 时可用。"""
+        if not self.hc_enabled:
+            raise RuntimeError("hc_sinkhorn_iters must be > 0 and num_residual_streams > 1")
+        b, t, _ = ref.shape
+        raw = self.mix[layer_idx](ref).view(b, t, self.num_streams, self.num_streams)
+        return self._sinkhorn(F.softmax(raw, dim=-1))
 
     def init(self, x: torch.Tensor) -> torch.Tensor:
         if not self.enabled:
@@ -2297,6 +2353,14 @@ class GatedResidualStreams(nn.Module):
     def read(self, streams: torch.Tensor, layer_idx: int) -> torch.Tensor:
         if not self.enabled:
             return streams
+        if self.hc_enabled:
+            ref = streams.mean(dim=0)                                # [B,T,H]：所有流汇总后再算混合系数
+            w = torch.sigmoid(self.gates[layer_idx](ref))             # [B,T,S]
+            w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+            mix = self.hc_matrix(layer_idx, ref)                      # [B,T,S,S] 双随机
+            # 有效读取系数 = sum_s w_s * M[s,j]，让流形约束的混合矩阵参与跨流读取
+            coeff = torch.einsum("bts,btsj->btj", w, mix)
+            return torch.einsum("sbtd,btj->btd", streams, coeff)
         ref = streams[0]
         w = torch.sigmoid(self.gates[layer_idx](ref))               # [B,T,S]
         # 0 号流始终直通，其余流按门控叠加，初始时只读 0 号流即标准残差

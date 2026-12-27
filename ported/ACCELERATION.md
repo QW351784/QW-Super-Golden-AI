@@ -37,18 +37,18 @@
 | 1:3 稀疏/SWA 交替 | Hy4.1 flash、Muse Glimmer 1.5（3 局部 SWA : 1 全局） | Hy4.1：12 层 IndexPool 稀疏 + 30 层 SWA（512 窗口）；Glimmer：52 层里 39 层 SWA（2,048 窗口）+ 13 层全局 | 多数层只算局部窗口，少数层做稀疏/全局检索；30B dense 可把 1M 上下文装进 32GB 消费卡 | 已实现 `attn_type="swa"`（无 indexer）+ `swa_window` + `layer_windows` 逐层窗口；可与 `mla` 稀疏层混排；MTP layer0 为 swa/mla 的 RoPE 问题已修 |
 | 融合 RMSNorm | PyTorch 2.4+（工程优化） | `F.rms_norm` 单内核替代手写 float32 归约 | GPU 上减少 kernel 数与中间张量；不改数值口径 | `modeling_fusion.RMSNorm` 已优先走融合算子，CPU 对照误差 0 |
 | CSA2 两级索引 + 跨层 KV 复用 | DeepSeek-V4.1-Flash-1214 | SWA 128 + Compressor/Indexer（top-512）+ candidate block（8×top-2048 块）；KV 源层 `[2,8,14,20]`，indexer 共享 8 层 | 官方论文：全局 KV cache 890 B/token（约 V4-Flash 的 1/4）；持久 KV 约 1/8（SWA Bounded Replay） | DSIndexer 已有；candidate block 与 FP4 KV 未实现 |
-| Hyper-Connections | DeepSeek-V4.1-1214、GLM-5.3 mHC | `hc_mult=4`、20 轮 Sinkhorn 残差流 | 改善深层残差/训练稳定性 | 未实现 |
+| Hyper-Connections | DeepSeek-V4.1-1214、GLM-5.3 mHC | `hc_mult=4`、20 轮 Sinkhorn 残差流 | 改善深层残差/训练稳定性 | `GatedResidualStreams` 增加可选 `hc_sinkhorn_iters=20` + `num_residual_streams=4` 流形约束混合矩阵，默认 0 关闭、不增参数 |
 | 非对称 CED | DeepSeek-V4.1-1214 | prefill 激活 8B / decode 激活 16B | 长输入 Agent 负载更省算力 | QW 当前统一按 878B 激活口径，未区分阶段 |
 | MLA 低秩 KV | DeepSeek V4.1、Kimi K3.1 Pro | kv_lora 512/4096 | KV cache 体积大幅压缩 | 已实现 |
 | MoE 少激活 | 九家全部 | 16B / 3B / 12B / 18B / 42B 激活 | 算力只花在激活专家上 | 已实现 top-87 + 1 共享 |
 | MTP / 草稿模型 | DeepSeek MTP、Qwen4 MTP-3、MiMo DFlash | 并行预测多个 token 再验证 | Qwen4 单 H100 单请求 222→270 tok/s（MTP-3） | 有 MTP 2 层；投机验证见 `adapters/speculative.py` |
 | DFlash 块级投机 | MiMo V2.6 Pro | 5 层 SWA drafter，block 8，一次出 7 token | 接受长度 Coding 6.30 / Math 5.56 / Agent 4.29 | 适配器 + 配方已加 |
 | DSpark 块级投机 | DeepSeek-V4.1-Flash-1214 | 3 层 draft、block 5、noise token 128799、目标层 `[37,38,39]`、Markov rank 256 + confidence head、draft 专家 128 选 3 | 官方称 1214 用并行工具调用 + 投机缩短端到端耗时，输出长度近似不变 | 配方已加；草稿 token 构造 / Markov 偏置 / 置信度头已搬进 `speculative.py` |
-| 模态 token 压缩 | MiMo V2.6 | 音频 25Hz→6.25Hz（4 帧 1 patch）；视觉 2×2 merge | 音频/视频序列缩短 4 倍 | 视觉有 2×2 merge，音频暂未实现 4 帧 patch |
+| 模态 token 压缩 | MiMo V2.6 | 音频 25Hz→6.25Hz（4 帧 1 patch）；视觉 2×2 merge | 音频/视频序列缩短 4 倍 | 视觉有 2×2 merge；`AudioConfig.patch_frames=4` 已实现 4 帧 patch 线性压缩（默认 1 关闭） |
 | Engram n-gram 查表 | DeepSeek V4.1、Hy4.1 flash | n-gram 记忆查表代替部分计算；Hy4.1 用 64B bigram/trigram 参数、4 层（1/11/21/31） | 降低 MoE 激活开销；QW 静态容量 20M×8×256 最大 | 已实现 Engram；Hy4 的 4 层/512 专家 top-16/Latent 1536 均可配置，映射见 `recipes/hy4_1_flash_merge.json` |
 | 可写长期/代码记忆（外挂） | Hy-Memory 2.0（Apache-2.0） | 聊天 L0-L7 分层、工作 fact/experience、代码 diff-chain；模型+框架+App 三层开源 | 四套记忆系统宏平均 55.49 > Opus5 54.62 > 1214 53.64；CodeMemoryBench 64.2%、SWE-ContextBench 28.3% | 已加 `ported/adapters/memory.py` 的 `HyMemoryLite`（纯标准库，三场景、搜索、版本链、JSON 持久化）；不重训模型 |
 | FP8 权重与激活 | DeepSeek V4.1、MiMo V2.6 | FP8 训练；MoE 专家选择性 FP4 | Blackwell NVFP4 让 DeepInfra 成本 20c→5c/M | 已落 CPU 数值验证工具 `adapters/fp8_validation.py`；GPU kernel 待接 TransformerEngine / DeepGEMM |
-| mHC 超连接 | GLM-5.3-Flash | 流形约束超连接 | 官方称提升 scaling 效率 | 未实现 |
+| mHC 超连接 | GLM-5.3-Flash | 流形约束超连接 | 官方称提升 scaling 效率 | `GatedResidualStreams.hc_matrix` 用 Sinkhorn 迭代（默认 20）做双随机混合；`hc_sinkhorn_iters=0` 保持原门控残差，默认关闭 |
 | head-wise gate / token 预算 | Step-5 | 每个 head 门控 + 稀疏预算 | 同智能更省 token | 配置有 gate，代码简化 |
 | 前缀缓存 / 上下文缓存 | 各家 API | 重复前缀命中缓存 | 缓存命中价约 1–5 折（例：Qwen4 缓存 0.02 元 vs 0.4 元） | 已实现模型级 KV cache 增量解码（`KVCache`）；服务层前缀缓存/分页调度未实现 |
 
@@ -77,6 +77,17 @@
 | NVFP4 专家量化 | DeepInfra 把 MoE 推理从 20c 降到 10c，再 NVFP4 降到 5c / 百万 token |
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
+
+## 4. 2026-12-27 R15 能力增强（可选结构开关，默认关闭；不改锁定配置/参数量/预算）
+
+> 本轮面向“提升能力”，把 Accelerate 清单里两个明确的未实现项落成代码：**mHC 风格流形约束残差流**与 **MiMo 音频 4 帧 patch 压缩**。两者均为显式可选开关，默认值保持关闭，`config.json`、锁定部署配置、预算口径、既有模型输出与默认参数量不变；开启后才新增对应参数与能力。锁定配置仍为 96 层 / 10028.63B 总参 / 877.99B 激活 / 1.05M 上下文。
+
+| # | 能力项 | 落点 | 开启方式与效果 |
+|---|---|---|---|
+| R15-1 | **mHC 流形约束残差流（Hyper-Connections 风格）** | `FusionConfig.hc_sinkhorn_iters=0`、`hc_eps=1e-6`；`num_residual_streams>1` 且 `hc_sinkhorn_iters>0` 时，`GatedResidualStreams` 新增每层 `mix` 线性投影，输出 `[B,T,S,S]` 混合矩阵，经 `softmax` 后交替行/列归一化 `hc_sinkhorn_iters` 次，近似双随机；读取时用 `w_s × M[s,j]` 得到有效跨流系数。动态矩阵初始化为近单位阵，输入可梯度反传 | 设置 `num_residual_streams=4, hc_sinkhorn_iters=20`（相对默认单流 tiny 多 5,184 参数：4 流门控 1,024 + mHC `mix` 4,160）；单测验证矩阵非负、行/列和误差 <1e-4、前向/反向正常；`hc_sinkhorn_iters=0` 时与原 `GatedResidualStreams` 完全一致 |
+| R15-2 | **音频 4 帧 patch 压缩（25Hz→6.25Hz）** | `AudioConfig.patch_frames=1`（默认关闭）；`AudioEncoder` 在两个 stride-2 卷积得到 25Hz 特征后，把连续 `patch_frames` 帧拼接并线性投影回原 hidden（4 帧时 `patch_proj` 为 `4*hidden -> hidden`），不足 4 帧时右侧补零后向上取整；随后走原有 Transformer blocks 与输出投影 | 设置 `audio_config.patch_frames=4`：音频 token 序列缩短 4 倍（示例 10 帧→3 token），减少后续音频 Transformer/融合序列长度；默认 `patch_frames=1` 不建 `patch_proj`、输出与原来一致；单测验证 shape、反向梯度与非法配置报错 |
+
+**R15 验证**：78 项单测全部通过（新增 2 项：mHC 双随机矩阵/梯度/默认不变、音频 4 帧 patch shape/梯度/非法值）；`test_forward.py`、`count_params.py`（仍为总参 10028.63B / 纯文本 877.99B / 含多模态 880.27B）、`bench_fast_paths.py` 正常；默认配置参数数仍为 0.37M tiny（366,652 参数），默认 tiny 推理 logits 与 R14 对照最大误差 **0.0**、state_dict 键集合一致；未改 `config.json`、`config_ollama_4060.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。可选开启方式见 `ported/recipes/r15_capability_switches.json`，无需改锁定配置即可在实验配置中覆盖。
 
 ## 4. 2026-12-27 R14 已落地（同能力、零接口变化；MoE 单遍 token 分块降峰值 + Delta 分块推理临时量原地复用）
 
