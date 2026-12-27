@@ -1,5 +1,5 @@
 {
-  "title": "R15 可选能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩",
+  "title": "R15/R16 可选能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 两级候选块索引",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -21,6 +21,16 @@
       "status": "implemented_optional",
       "source": "MiMo-V2.6 audio patch encoder (25Hz -> 6.25Hz, four frames per patch)",
       "note": "25Hz 音频特征按 4 帧拼 patch 后线性压缩，序列缩短 4 倍；默认 patch_frames=1 不增参数"
+    },
+    "csa2_candidate_blocks": {
+      "config": {
+        "index_candidate_block_size": 8,
+        "index_candidate_topk_blocks": 2048
+      },
+      "status": "implemented_optional_r16",
+      "source": "DeepSeek-V4.1-Flash CSA2 two-level sparse attention candidate block",
+      "note": "先按块内最大分选 top-k 候选块，再在候选块内选 index_topk 个 token；默认 0 关闭，需成对设置"
     }
-  }
+  },
+  "ready_config": "config_capability.json（启用全部三个能力开关的 10T 能力实验配置；锁定 config.json 不变）"
 }

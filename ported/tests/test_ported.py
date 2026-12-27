@@ -679,5 +679,54 @@ class TestCapabilityR15(unittest.TestCase):
             AudioConfig(patch_frames=0)
 
 
+class TestCapabilityR16(unittest.TestCase):
+    def test_csa2_candidate_block_index_and_step_keep(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.index_topk = 4
+        cfg.index_candidate_block_size = 2
+        cfg.index_candidate_topk_blocks = 2
+        idx = DSIndexer(cfg)
+        x = torch.randn(1, 16, cfg.hidden_size)
+        causal = torch.tril(torch.ones(1, 1, 16, 16, dtype=torch.bool))
+        keep = idx(x, mask=causal)
+        self.assertEqual(tuple(keep.shape), (1, cfg.index_n_heads, 16, 16))
+        self.assertLessEqual(int(keep.sum(-1).max()), 4)
+        self.assertTrue(torch.equal(keep & ~causal, torch.zeros_like(keep)))
+        # 与手动两级选择（先块 top-2，再 token top-4）逐位一致
+        q = idx.q_proj(x).view(1, 16, cfg.index_n_heads, cfg.index_head_dim).transpose(1, 2)
+        k = idx.k_proj(x)
+        scores = torch.einsum("bhtd,bsd->bhts", q, k) / (cfg.index_head_dim ** 0.5)
+        scores = scores.masked_fill(~causal, float("-inf"))
+        blocks = scores.view(1, cfg.index_n_heads, 16, 8, 2).amax(dim=-1)
+        bkeep = torch.zeros_like(blocks, dtype=torch.bool).scatter_(-1, blocks.topk(2, -1).indices, True)
+        scores = scores.masked_fill(~bkeep.unsqueeze(-1).expand_as(scores.view(1, cfg.index_n_heads, 16, 8, 2)).reshape_as(scores), float("-inf"))
+        ref = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, scores.topk(4, -1).indices, True) & causal
+        self.assertTrue(torch.equal(keep, ref))
+        self.assertTrue(torch.equal(keep, idx.step_keep(x, k, causal, 0)))
+        # 非法部分配置应报错
+        bad = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        bad.index_candidate_block_size = 2
+        with self.assertRaises(ValueError):
+            FusionConfig(**{**bad.__dict__})
+
+    def test_capability_config_is_opt_in_and_counted(self):
+        from count_params import count
+        base = FusionConfig.from_json(str(ROOT / "config.json"))
+        cap = FusionConfig.from_json(str(ROOT / "config_capability.json"))
+        self.assertEqual(base.num_residual_streams, 1)
+        self.assertEqual(base.hc_sinkhorn_iters, 0)
+        self.assertEqual(base.audio_config.patch_frames, 1)
+        self.assertEqual(cap.num_residual_streams, 4)
+        self.assertEqual(cap.hc_sinkhorn_iters, 20)
+        self.assertEqual(cap.audio_config.patch_frames, 4)
+        self.assertEqual(cap.index_candidate_block_size, 8)
+        t0, a0, aa0, _, _ = count(base)
+        t1, a1, aa1, _, _ = count(cap)
+        self.assertGreater(t1, t0)
+        self.assertGreater(a1, a0)
+        self.assertGreater(aa1, aa0)
+        self.assertEqual(t1 - t0, 19924480)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

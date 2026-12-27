@@ -177,6 +177,10 @@ class FusionConfig:
     # 512 块 × 4 token = 最多 2048 个可见位置；0 表示关闭，保持逐 token DSA
     qsa_block_size: int = 4
     qsa_block_topk: int = 0
+    # DeepSeek-V4.1 CSA2 风格两级稀疏索引：先选 top-k 个候选块，再在候选块内选 token
+    # 0 表示关闭；两级块配置需同时启用，块大小 >= 2
+    index_candidate_block_size: int = 0
+    index_candidate_topk_blocks: int = 0
     # Qwen4-35B-A3B：4 条残差流 + 门控残差连接（1 表示关闭，保持标准残差）
     num_residual_streams: int = 1
     # DeepSeek-V4.1 / GLM-5.3 mHC：多流读取时用 Sinkhorn 约束的动态混合矩阵（0 表示沿用普通门控残差）
@@ -276,6 +280,10 @@ class FusionConfig:
             raise ValueError("hc_eps must be > 0")
         if self.qsa_block_topk > 0 and self.qsa_block_size < 2:
             raise ValueError("qsa_block_size must be >= 2 when qsa_block_topk > 0")
+        if (self.index_candidate_block_size > 0) != (self.index_candidate_topk_blocks > 0):
+            raise ValueError("index_candidate_block_size and index_candidate_topk_blocks must both be > 0")
+        if self.index_candidate_block_size > 0 and self.index_candidate_block_size < 2:
+            raise ValueError("index_candidate_block_size must be >= 2")
         if self.ple_vocab_size > 0:
             if self.ple_heads < 2 or self.ple_heads % 2 != 0:
                 raise ValueError("ple_heads must be an even number >= 2")
@@ -543,6 +551,8 @@ class DSIndexer(nn.Module):
         # Qwen4 QSA：先按 4-token 块合并 key 选 top-512 块，再让块内 token 参与注意力
         self.qsa_block_size = int(cfg.qsa_block_size)
         self.qsa_block_topk = int(cfg.qsa_block_topk)
+        self.candidate_block_size = int(cfg.index_candidate_block_size)
+        self.candidate_topk_blocks = int(cfg.index_candidate_topk_blocks)
 
     def _qsa_block_select(self, scores: torch.Tensor, keep: Optional[torch.Tensor]) -> torch.Tensor:
         """QSA 块级稀疏选择：scores [B,H,T,S]，keep [B,1/ H,T,S] 或 None（无 mask 快速路径）。"""
@@ -559,6 +569,27 @@ class DSIndexer(nn.Module):
         block_keep = block_keep & torch.isfinite(block_scores)
         selected = block_keep.unsqueeze(-1).expand(b, h, t, nb, bs).reshape(b, h, t, nb * bs)[..., :total]
         return selected if keep is None else (selected & keep.bool())
+
+    def _candidate_block_select(self, scores: torch.Tensor, keep: Optional[torch.Tensor]) -> torch.Tensor:
+        """CSA2 风格候选块：块内最大分作为块分，选 top-k 块后返回同形状 bool 掩码。"""
+        b, h, t, total = scores.shape
+        bs = self.candidate_block_size
+        pad = (bs - total % bs) % bs
+        work = F.pad(scores, (0, pad), value=float("-inf")) if pad else scores
+        nb = work.shape[-1] // bs
+        block_scores = work.view(b, h, t, nb, bs).amax(dim=-1)
+        kk = min(self.candidate_topk_blocks, nb)
+        bidx = block_scores.topk(kk, dim=-1).indices
+        block_keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, bidx, True)
+        block_keep = block_keep & torch.isfinite(block_scores)
+        selected = block_keep.unsqueeze(-1).expand(b, h, t, nb, bs).reshape(b, h, t, nb * bs)[..., :total]
+        return selected if keep is None else (selected & keep.bool())
+
+    def _apply_candidate_blocks(self, scores: torch.Tensor, keep: Optional[torch.Tensor]) -> torch.Tensor:
+        if self.candidate_block_size > 1 and self.candidate_topk_blocks > 0:
+            cand = self._candidate_block_select(scores, keep)
+            scores = scores.masked_fill(~cand, float("-inf"))
+        return scores
 
     def forward(self, x, mask=None, return_k=False):
         b, t, _ = x.shape
@@ -581,6 +612,7 @@ class DSIndexer(nn.Module):
         if mask is not None:
             m = mask if mask.dim() == 4 else mask[:, None, None, :]
             scores = scores.masked_fill(~m.bool(), float("-inf"))
+        scores = self._apply_candidate_blocks(scores, m)
         if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
             keep = self._qsa_block_select(scores, m)
             if return_k:
@@ -602,6 +634,7 @@ class DSIndexer(nn.Module):
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         scores = torch.einsum("bhtd,bsd->bhts", q, idx_k_all) / math.sqrt(self.head_dim)
         scores = scores.masked_fill(~keep, float("-inf"))
+        scores = self._apply_candidate_blocks(scores, keep)
         if self.qsa_block_topk > 0 and self.qsa_block_size > 1:
             return self._qsa_block_select(scores, keep)
         kk = min(self.topk, total)

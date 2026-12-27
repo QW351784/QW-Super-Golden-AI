@@ -81,15 +81,28 @@ def count(cfg: FusionConfig):
     # 音频
     da = cfg.audio_config.hidden_size
     ablks = cfg.audio_config.num_hidden_layers
+    audio_patch = 0
+    if cfg.audio_config.patch_frames > 1:
+        audio_patch = cfg.audio_config.patch_frames * da * da
     audio = (
         cfg.audio_config.mel_bins * da * cfg.audio_config.conv_kernel
         + da * da * cfg.audio_config.conv_kernel
         + ablks * (4 * da * da + 2 * da * cfg.audio_config.intermediate_size)
         + da * d
+        + audio_patch
     )
-    total += vision + audio
+    # 可选残差流 / mHC 混合矩阵（默认单流、关闭时为 0）
+    streams = 0
+    if cfg.num_residual_streams > 1:
+        S = cfg.num_residual_streams
+        streams = cfg.num_hidden_layers * (S * d)  # gates: Linear(d, S, bias=False)
+        if cfg.hc_sinkhorn_iters > 0:
+            streams += cfg.num_hidden_layers * (S * S * d + S * S)  # mix: Linear(d, S*S, bias=True)
+    total += vision + audio + streams
     parts["视觉 ViT（整体）"] = vision
     parts["音频编码器（整体）"] = audio
+    if streams:
+        parts["残差流/mHC（全部层）"] = streams
     parts["MTP（2层）"] = mtp
 
     active = parts["索引器（全局共享1个）"]
@@ -100,7 +113,7 @@ def count(cfg: FusionConfig):
         + cfg.num_experts_per_tok * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
         + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
     )
-    active += per_moe_active * n_moe + dense * n_dense
+    active += per_moe_active * n_moe + dense * n_dense + streams
     active_all = active + vision + audio + mtp
     return total, active, active_all, parts, (n_mla, n_delta, n_mamba, n_moe, n_dense)
 
