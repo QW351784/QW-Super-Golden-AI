@@ -954,24 +954,52 @@ class MLAttention(nn.Module):
                 if cache_idx is not None:
                     cache_idx[:, start:end].copy_(self.indexer.k_proj(xc))
             del xc
-            if k_tail is None:
-                k_local, v_local, offset = k, v, 0
-            else:
-                k_local = torch.cat([k_tail, k], dim=2)
-                v_local = torch.cat([v_tail, v], dim=2)
-                offset = k_tail.shape[2]
             out_bt = q.new_empty(b, L, self.n_heads, self.v_head_dim)
-            self._attend_windowed(
-                q, k_local, v_local, position_offset=offset, out_bt=out_bt,
-                keep_cache=keep_cache, sdpa_cache=sdpa_cache,
-            )
-            if end < t:
-                tail_len = min(window, k_local.shape[2])
-                k_tail = k_local[:, :, -tail_len:].clone()
-                v_tail = v_local[:, :, -tail_len:].clone()
+            if k_tail is None or L <= window:
+                # 首块或短块：key 总数不超过历史尾窗 + 当前块，直接沿用原来的局部拼接。
+                if k_tail is None:
+                    k_local, v_local, offset = k, v, 0
+                else:
+                    k_local = torch.cat([k_tail, k], dim=2)
+                    v_local = torch.cat([v_tail, v], dim=2)
+                    offset = k_tail.shape[2]
+                self._attend_windowed(
+                    q, k_local, v_local, position_offset=offset, out_bt=out_bt,
+                    keep_cache=keep_cache, sdpa_cache=sdpa_cache,
+                )
+                if end < t:
+                    tail_len = min(window, k_local.shape[2])
+                    k_tail = k_local[:, :, -tail_len:].clone()
+                    v_tail = v_local[:, :, -tail_len:].clone()
+                else:
+                    k_tail = v_tail = None
+                del k_local, v_local
             else:
-                k_tail = v_tail = None
-            del q, k, v, k_local, v_local
+                # 长块且已有历史尾窗：只有前 window 个 query 会看到上一块尾部；
+                # 其余 query 的可见 key 全在当前块内。因此把前 window 个 query 单独
+                # 用 [tail + 当前块前缀] 的小缓冲算，剩余 query 直接读 k/v 当前块，
+                # 不再为整块 4096 token 复制 [tail + k] 的整份 key/value 缓冲。
+                tail_len = k_tail.shape[2]
+                q_pref = q[:, :, :window]
+                k_pref = torch.cat([k_tail, k[:, :, :window]], dim=2)
+                v_pref = torch.cat([v_tail, v[:, :, :window]], dim=2)
+                self._attend_windowed(
+                    q_pref, k_pref, v_pref, position_offset=tail_len,
+                    out_bt=out_bt[:, :window], keep_cache=keep_cache, sdpa_cache=sdpa_cache,
+                )
+                del q_pref, k_pref, v_pref
+                if window < L:
+                    self._attend_windowed(
+                        q[:, :, window:], k, v, position_offset=window,
+                        out_bt=out_bt[:, window:], keep_cache=keep_cache, sdpa_cache=sdpa_cache,
+                    )
+                if end < t:
+                    tail_len_new = min(window, L)
+                    k_tail = k[:, :, -tail_len_new:].clone()
+                    v_tail = v[:, :, -tail_len_new:].clone()
+                else:
+                    k_tail = v_tail = None
+            del q, k, v
             if early_gate is not None:
                 if not torch.is_grad_enabled() and out_bt.dtype == early_gate.dtype:
                     out_bt.mul_(early_gate.unsqueeze(-1))
@@ -2427,9 +2455,23 @@ class GatedResidualStreams(nn.Module):
 
     def _sinkhorn(self, m: torch.Tensor) -> torch.Tensor:
         """对最后一维 [..., S, S] 的非负矩阵交替行/列归一化，近似双随机。"""
+        if torch.is_grad_enabled() or m.dim() != 4:
+            for _ in range(self.hc_sinkhorn_iters):
+                m = m / (m.sum(dim=-1, keepdim=True) + self.hc_eps)
+                m = m / (m.sum(dim=-2, keepdim=True) + self.hc_eps)
+            return m
+        # 推理：m 来自本次 softmax 的临时张量，可直接原地归一化；行/列分母复用
+        # 两块 [B,T,S,1]/[B,T,1,S] 小缓冲，避免 20 次迭代每轮分配 4 份中间矩阵。
+        b, t, s, _ = m.shape
+        row = m.new_empty(b, t, s, 1)
+        col = m.new_empty(b, t, 1, s)
         for _ in range(self.hc_sinkhorn_iters):
-            m = m / (m.sum(dim=-1, keepdim=True) + self.hc_eps)
-            m = m / (m.sum(dim=-2, keepdim=True) + self.hc_eps)
+            torch.sum(m, dim=-1, keepdim=True, out=row)
+            row.add_(self.hc_eps)
+            m.div_(row)
+            torch.sum(m, dim=-2, keepdim=True, out=col)
+            col.add_(self.hc_eps)
+            m.div_(col)
         return m
 
     def hc_matrix(self, layer_idx: int, ref: torch.Tensor) -> torch.Tensor:
@@ -2453,7 +2495,10 @@ class GatedResidualStreams(nn.Module):
         if self.hc_enabled:
             ref = streams.mean(dim=0)                                # [B,T,H]：所有流汇总后再算混合系数
             w = torch.sigmoid(self.gates[layer_idx](ref))             # [B,T,S]
-            w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+            if torch.is_grad_enabled():
+                w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+            else:
+                w[..., 0] = 1.0
             mix = self.hc_matrix(layer_idx, ref)                      # [B,T,S,S] 双随机
             # 有效读取系数 = sum_s w_s * M[s,j]，让流形约束的混合矩阵参与跨流读取
             coeff = torch.einsum("bts,btsj->btj", w, mix)
@@ -2461,7 +2506,10 @@ class GatedResidualStreams(nn.Module):
         ref = streams[0]
         w = torch.sigmoid(self.gates[layer_idx](ref))               # [B,T,S]
         # 0 号流始终直通，其余流按门控叠加，初始时只读 0 号流即标准残差
-        w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+        if torch.is_grad_enabled():
+            w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+        else:
+            w[..., 0] = 1.0
         return torch.einsum("sbtd,bts->btd", streams, w)
 
     def write(self, streams: torch.Tensor, layer_idx: int, y: torch.Tensor) -> torch.Tensor:
@@ -2716,17 +2764,32 @@ class FusionModel(nn.Module):
             )
             passes = self.cfg.loop_passes_for_thinking(level)
             schedule = self.cfg.execution_schedule(loop_passes=passes)
-            ids = input_ids
             cache = KVCache(len(schedule)) if use_cache else None
+            if cache is None:
+                ids = input_ids
+                for _ in range(max_new_tokens):
+                    out = self.forward(
+                        input_ids=ids, use_cache=False,
+                        thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
+                    )
+                    nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
+                    ids = torch.cat([ids, nxt], dim=1)
+                return ids
+            # 带 KV cache：只把新生成 token 追加进列表，结束一次性拼接，避免每步
+            # torch.cat([ids, nxt]) 把整段 prompt（长上下文下可达百万 token）重复拷贝。
+            generated = []
+            step_ids = input_ids
             for _ in range(max_new_tokens):
-                step_ids = ids if (cache is None or cache.seen == 0) else ids[:, -1:]
                 out = self.forward(
-                    input_ids=step_ids, past_key_values=cache, use_cache=use_cache,
+                    input_ids=step_ids, past_key_values=cache, use_cache=True,
                     thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
                 )
                 nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
-                ids = torch.cat([ids, nxt], dim=1)
-            return ids
+                generated.append(nxt)
+                step_ids = nxt
+            if not generated:
+                return input_ids
+            return torch.cat([input_ids, *generated], dim=1)
         finally:
             self.train(was_training)
 

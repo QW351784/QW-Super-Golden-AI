@@ -78,6 +78,19 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R18 同能力纯代码优化（降本增效；零接口/零配置/零参数量变化）
+
+> 目标：不改变模型结构、锁定配置、KV cache 语义与数值结果，只减少长 prefill / 增量生成 / mHC 推理中的冗余拷贝和临时分配。
+
+| 编号 | 优化点 | 实现 | 收益 |
+|---|---|---|---|
+| R18-1 | **滑窗长 prefill 分块免整块 k/v 拼接** | `MLAttention._forward_chunked_window` 中，已有上一块尾窗且当前块 `L > window` 时，不再对整块做 `torch.cat([k_tail, k])` / `torch.cat([v_tail, v])`：只有前 `window` 个 query 用小缓冲 `[k_tail, k[:window]]` 单独算，剩余 `L-window` 个 query 直接读取当前块 k/v；下一块尾窗直接从当前 k/v 末尾切片。`L <= window` 或首块保持原拼接路径 | 锁定 10T 配置（window=128、chunk=4096、24 个 MLA 层、64 heads、head_dim=v_head_dim=128、fp16）下，每块每层少分配/拷贝 `(4096-128)*64*(128+128)*2 = 124 MiB`；24 层合计 **约 2.91 GiB/块**，170,929 上下文 42 块共少约 **122 GiB** 的拷贝与临时分配；输出与 R17 逐位一致（对照误差 **0.0**） |
+| R18-2 | **带 KV cache 的 `generate` 不再每步拼接整段 prompt** | `FusionModel.generate` 的 cache 路径把每步新 token 收集到列表，结束后一次性 `torch.cat([input_ids, *generated])`；`use_cache=False` 仍按原路径每步重算全序列 | 长 prompt 增量生成时不再每 token 复制整段 `ids`（170,929 token、1000 步 int64 约省 **1.27 GiB（1.37 GB）** 拷贝/分配），输出与旧实现逐 token 一致 |
+| R18-3 | **mHC 推理 Sinkhorn 原地归一化 + 门控首流免 cat** | `GatedResidualStreams._sinkhorn` 推理分支原地执行行/列归一化，并复用 `[B,T,S,1]`/`[B,T,1,S]` 两块小分母缓冲；`read` 推理分支用 `w[..., 0] = 1.0` 替代 `torch.cat([ones, w[...,1:]])`。训练/求梯度路径保持 out-of-place autograd 公式 | 20 轮 Sinkhorn 每层少分配约 40 份完整 `[B,T,S,S]` 临时矩阵（能力配置 `T=170,929, S=4, fp16` 约 **208.7 MiB（218.8 MB）/层** 的拷贝/分配），非 mHC 多流路径每层少一次 `[B,T,S]` cat；推理输出与梯度路径对照误差 **0.0** |
+| R18-4 | **验证覆盖** | `ported/tests/test_ported.py` 新增 `TestOptimizationR18`：分块滑窗 split 尾窗路径逐位对照、cache/no-cache `generate` 一致性、mHC 推理原地读取与梯度路径一致性 | 单测总数 82 → **85**，全部通过；锁定 `config.json` 默认 tiny logits 与 R17 对照误差 **0.0**，state_dict 键集合一致；`test_forward.py`、`bench_fast_paths.py` 正常；锁定 param 统计仍为 **10028.63B / 877.99B / 880.27B**，能力配置 **10028.65B / 878.01B / 880.29B** |
+
+**R18 验证**：85 项单测全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度张量、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 10 组基准正常；`count_params.py` 锁定/能力配置输出与 R17 一致。未修改 `config.json`、`config_ollama_4060.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`，KV cache 完整历史形状与语义保持不变。
+
 ## 4. 2026-12-27 R17 五档深度思考调节（低 / 中 / 高 / 极高 / 最高）
 
 > 按客户端五档菜单实现 **低、中、高、极高、最高** 五档深度思考，支持中文档位名及 `low/medium/high/xhigh/max` 别名。默认档位为 **中**；默认锁定配置不启用 Loop 段，因此默认 tiny/锁定配置的输出不受影响；在 `config_capability.json` 中启用中段 Loop 后，档位会实际改变推理计算深度。

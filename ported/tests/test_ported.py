@@ -790,5 +790,42 @@ class TestThinkingLevelR17(unittest.TestCase):
         self.assertEqual(cap.loop_passes_for_thinking("低"), 1)
 
 
+class TestOptimizationR18(unittest.TestCase):
+    def test_chunked_window_split_tail_is_bitwise_equivalent(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        model = FusionModel(cfg).eval()
+        mla = [lay for lay in model.layers if lay.attn_type == "mla"][0].attn
+        ids = torch.randint(0, cfg.vocab_size, (1, 20))
+        with torch.no_grad():
+            ref = model(input_ids=ids)["logits"]
+            mla._INFER_CHUNK_TOKENS = 8   # 第一块无尾窗、第二块走 split 路径、末块走短块路径
+            got = model(input_ids=ids)["logits"]
+        self.assertEqual(float((ref - got).abs().max()), 0.0)
+
+    def test_generate_cache_matches_no_cache(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 9))
+        with torch.no_grad():
+            a = model.generate(ids, max_new_tokens=4, use_cache=True)
+            b = model.generate(ids, max_new_tokens=4, use_cache=False)
+        self.assertTrue(torch.equal(a, b))
+
+    def test_mhc_read_inference_inplace_matches_grad_path(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.num_residual_streams = 4
+        cfg.hc_sinkhorn_iters = 4
+        gs = FusionModel(cfg).streams
+        x = torch.randn(1, 7, cfg.hidden_size)
+        streams = gs.init(x).clone()
+        with torch.enable_grad():
+            ref = gs.read(streams.clone(), 0)
+        with torch.no_grad():
+            got = gs.read(streams.clone(), 0)
+        self.assertEqual(float((ref.detach() - got).abs().max()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
