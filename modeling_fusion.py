@@ -1113,6 +1113,7 @@ def chunked_gated_delta_rule(
         return q.new_zeros(b, h, 0, dv), state
     use_bt = out_layout == "bthd"
     csize = max(1, int(chunk_size))
+    inference = not torch.is_grad_enabled()
     # 预分配整段输出与复用块内三角掩码：不保留各块输出再做 cat，峰值少一份 [B,H,T,Dv]。
     # out_layout="bthd" 时直接按投影输入布局写回，返回后 reshape 给 o_proj 为零拷贝视图。
     out_all = q.new_empty(b, t, h, dv) if use_bt else q.new_empty(b, h, t, dv)
@@ -1127,8 +1128,16 @@ def chunked_gated_delta_rule(
         bc = beta[:, :, start:end]
         ac = alpha[:, :, start:end]
         # g_i = sum_{j<=i} log(alpha_j)，块内累计衰减
-        g = torch.cumsum(ac.clamp_min(1e-6).log(), dim=-1)
-        g_prev = torch.cat([torch.zeros_like(g[:, :, :1]), g[:, :, :-1]], dim=-1)
+        if inference:
+            # 推理：所有临时矩阵都在块内原地复用，避免每块重复分配
+            # [B,H,L,L] 级的 exp/权重/加法结果；不修改调用方输入。
+            g = ac.clone()
+            g.clamp_min_(1e-6).log_().cumsum_(dim=-1)
+            g_prev = g.new_zeros(b, h, length)
+            g_prev[:, :, 1:] = g[:, :, :-1]
+        else:
+            g = torch.cumsum(ac.clamp_min(1e-6).log(), dim=-1)
+            g_prev = torch.cat([torch.zeros_like(g[:, :, :1]), g[:, :, :-1]], dim=-1)
         kk = kc @ kc.transpose(-1, -2)                         # k_i·k_j
         masks = mask_cache.get(length)
         if masks is None:
@@ -1138,31 +1147,74 @@ def chunked_gated_delta_rule(
             mask_cache[length] = masks
         strict, tril_out = masks
         # (I + L) U = beta * (V - exp(g_{i-1}) * K S_prev)
-        diff_l = (g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
-        # 先原地生成下三角矩阵，再 masked_fill_ 清零上三角，省掉 zeros_like(kk) 整块
-        # 临时量及 torch.where 输出拷贝；被清零位置的值随后丢弃，不影响数值。
-        lmat = bc.unsqueeze(-1) * torch.exp(diff_l) * kk
+        if inference:
+            lmat = g_prev.unsqueeze(-1) - g.unsqueeze(-2)
+            lmat.clamp_max_(0)
+            lmat.exp_()
+            lmat.mul_(bc.unsqueeze(-1))
+            lmat.mul_(kk)
+        else:
+            diff_l = (g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
+            # 先原地生成下三角矩阵，再 masked_fill_ 清零上三角，省掉 zeros_like(kk) 整块
+            # 临时量及 torch.where 输出拷贝；被清零位置的值随后丢弃，不影响数值。
+            lmat = bc.unsqueeze(-1) * torch.exp(diff_l) * kk
         lmat.masked_fill_(~strict[None, None], 0)
-        eye = eye_cache.get(length)
-        if eye is None:
-            eye = torch.eye(length, dtype=q.dtype, device=q.device)
-            eye_cache[length] = eye
-        rhs = bc.unsqueeze(-1) * (
-            vc - torch.exp(g_prev).unsqueeze(-1) * (kc @ state)
-        )
-        upd = torch.linalg.solve_triangular(eye + lmat, rhs, upper=False, unitriangular=True)
+        if inference:
+            rhs = kc @ state
+            rhs.mul_(torch.exp(g_prev).unsqueeze(-1))
+            rhs.neg_()
+            rhs.add_(vc)
+            rhs.mul_(bc.unsqueeze(-1))
+            # lmat 上三角已清零且为严格下三角；对角线原地加 1，省掉 eye+lmat 整块分配。
+            lmat.diagonal(dim1=-2, dim2=-1).add_(1.0)
+            upd = torch.linalg.solve_triangular(
+                lmat, rhs, upper=False, unitriangular=True
+            )
+        else:
+            eye = eye_cache.get(length)
+            if eye is None:
+                eye = torch.eye(length, dtype=q.dtype, device=q.device)
+                eye_cache[length] = eye
+            rhs = bc.unsqueeze(-1) * (
+                vc - torch.exp(g_prev).unsqueeze(-1) * (kc @ state)
+            )
+            upd = torch.linalg.solve_triangular(
+                eye + lmat, rhs, upper=False, unitriangular=True
+            )
         # o_i = exp(g_i) * q_i^T*S_prev + sum_{j<=i} exp(g_i-g_j)*(q_i·k_j)*U_j
-        diff_o = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
-        weights = torch.exp(diff_o) * (qc @ kc.transpose(-1, -2))
-        weights.masked_fill_(~tril_out[None, None], 0)
-        out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
+        if inference:
+            weights = qc @ kc.transpose(-1, -2)
+            diff_o = g.unsqueeze(-1) - g.unsqueeze(-2)
+            diff_o.clamp_max_(0)
+            diff_o.exp_()
+            weights.mul_(diff_o)
+            del diff_o
+            weights.masked_fill_(~tril_out[None, None], 0)
+            out = qc @ state
+            out.mul_(torch.exp(g).unsqueeze(-1))
+            out.add_(weights @ upd)
+        else:
+            diff_o = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0)
+            weights = torch.exp(diff_o) * (qc @ kc.transpose(-1, -2))
+            weights.masked_fill_(~tril_out[None, None], 0)
+            out = torch.exp(g).unsqueeze(-1) * (qc @ state) + weights @ upd
         if use_bt:
             out_all[:, start:end] = out.transpose(1, 2)
         else:
             out_all[:, :, start:end] = out
         last_g = g[:, :, -1]
-        kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
-        state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + kw.transpose(-1, -2) @ upd
+        if inference:
+            scale = last_g.unsqueeze(-1) - g
+            scale.clamp_max_(0)
+            scale.exp_()
+            kw = kc * scale.unsqueeze(-1)
+            decay = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1)
+            new_state = kw.transpose(-1, -2) @ upd
+            new_state.add_(state * decay)
+            state = new_state
+        else:
+            kw = torch.exp((last_g.unsqueeze(-1) - g).clamp_max(0)).unsqueeze(-1) * kc
+            state = torch.exp(last_g).unsqueeze(-1).unsqueeze(-1) * state + kw.transpose(-1, -2) @ upd
     return out_all, state
 
 
@@ -1787,13 +1839,17 @@ class MoE(nn.Module):
         self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1),
                              cfg.gate_floor, non_gated_relu2=cfg.moe_relu2)
 
+    # 长上下文推理按 token 块完整走完路由、专家与共享专家，避免为全序列同时保留
+    # 多份 [T, latent] / [T, hidden] 级缓冲；块越大专家分组 GEMM 越集中。
+    _INFER_CHUNK_TOKENS = 4096
+
     def add_into_residual(self, residual, norm):
         """推理专用：把 MoE(norm(residual)) 分块原地累加进 residual。
 
-        两遍 token 分块：第一遍只产生归一化块、路由 top-k 与 latent z，不保存整份
-        [B,T,H] 归一化激活；路由专家算完 routed 后，第二遍重算较轻的逐 token RMSNorm，
-        以块为单位算 shared/up 并直接写回 residual。这样同时省掉整份 norm2、shared、
-        up 和 MoE 输出四份 [B,T,H] 级缓冲；数学上仍是
+        每个 token 的 MoE 输出彼此独立，直接把 token 维切成较大的块，块内完整走
+        一遍「norm → router/top-k → down latent → 路由专家 → 共享专家 → up」并
+        原地加回 residual。这样不再保留整段 z、routed、w/idx 缓冲，同时共享专家
+        和 routed 的活跃区也只按块存在；数学上仍是
         residual + (up(routed) + shared(norm(residual)))，逐 token 等价。
         """
         if residual.dim() != 3:
@@ -1801,32 +1857,29 @@ class MoE(nn.Module):
         b, t, d = residual.shape
         n_tok = b * t
         flat = residual.reshape(n_tok, d)
-        chunk = max(1, int(Expert._INFER_CHUNK_TOKENS))
+        chunk = max(1, int(self._INFER_CHUNK_TOKENS))
         k = self.k
-        w_buf = flat.new_empty(n_tok, k)
-        idx_buf = torch.empty((n_tok, k), dtype=torch.long, device=flat.device)
-        z = flat.new_empty(n_tok, self.down.out_features)
         for start in range(0, n_tok, chunk):
             end = min(start + chunk, n_tok)
-            n_c = norm(flat[start:end])
+            length = end - start
+            r_c = flat[start:end]
+            n_c = norm(r_c)
             logits = self.router(n_c)
             logits.sigmoid_()
             logits.add_(self.router_bias)
             w_c, idx_c = logits.topk(k, dim=-1)
             w_c.div_(w_c.sum(-1, keepdim=True))
-            w_buf[start:end].copy_(w_c)
-            idx_buf[start:end].copy_(idx_c)
-            torch.matmul(n_c, self.down.weight.t(), out=z[start:end])
-            del n_c, logits, w_c, idx_c
-        routed = self._dispatch_grouped(z, idx_buf.reshape(-1), w_buf.reshape(-1), n_tok)
-        del z, idx_buf, w_buf
-        for start in range(0, n_tok, chunk):
-            end = min(start + chunk, n_tok)
-            r_c = flat[start:end]
-            n_c = norm(r_c)
+            del logits
+            z_c = torch.matmul(n_c, self.down.weight.t())
+            routed_c = self._dispatch_grouped(
+                z_c, idx_c.reshape(-1), w_c.reshape(-1), length
+            )
+            del z_c, idx_c, w_c
+            # 先算共享专家并释放归一化块，再算 up，避免三份 [L,hidden] 同时驻留。
             shared = self.shared._forward_inference(n_c)
             del n_c
-            up = F.linear(routed[start:end], self.up.weight)
+            up = F.linear(routed_c, self.up.weight)
+            del routed_c
             if up.dtype == shared.dtype:
                 up.add_(shared)
                 del shared
@@ -1838,7 +1891,6 @@ class MoE(nn.Module):
             else:
                 flat[start:end] = r_c + up
             del up
-        del routed
         return residual
 
     def forward(self, x, **kwargs):

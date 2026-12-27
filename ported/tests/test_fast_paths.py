@@ -828,6 +828,59 @@ class TestFastPaths(unittest.TestCase):
 
 
 
+    def test_r14_moe_chunked_add_into_residual_matches_reference(self):
+        torch.manual_seed(0)
+        cfg = tiny_cfg()
+        moe = MoE(cfg).eval()
+        norm = RMSNorm(cfg.hidden_size).eval()
+        x = torch.randn(2, 29, cfg.hidden_size)
+        x0 = x.clone()
+        old_chunk = MoE._INFER_CHUNK_TOKENS
+        try:
+            with torch.no_grad():
+                MoE._INFER_CHUNK_TOKENS = 7
+                got = x.clone()
+                ptr = got.data_ptr()
+                ret = moe.add_into_residual(got, norm)
+                MoE._INFER_CHUNK_TOKENS = 10 ** 9
+                got_full = x.clone()
+                moe.add_into_residual(got_full, norm)
+        finally:
+            MoE._INFER_CHUNK_TOKENS = old_chunk
+        self.assertIs(ret, got)
+        self.assertEqual(got.data_ptr(), ptr)
+        self.assertLess((got - got_full).abs().max().item(), 1e-5)
+        self.assertTrue(torch.equal(x, x0))
+        with torch.enable_grad():
+            ref = x0 + moe(norm(x0))
+        self.assertLess((got - ref).abs().max().item(), 1e-5)
+
+    def test_r14_delta_chunk_inplace_inference_matches_grad_and_inputs(self):
+        torch.manual_seed(0)
+        b, h, t, dk, dv = 2, 3, 37, 8, 8
+        q = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        k = F.normalize(torch.randn(b, h, t, dk), dim=-1)
+        v = torch.randn(b, h, t, dv)
+        beta = torch.sigmoid(torch.randn(b, h, t))
+        alpha = torch.sigmoid(torch.randn(b, h, t))
+        state0 = torch.randn(b, h, dk, dv) * 0.1
+        clones = [q.clone(), k.clone(), v.clone(), beta.clone(), alpha.clone(), state0.clone()]
+        with torch.no_grad():
+            y_fast, st_fast = chunked_gated_delta_rule(
+                q, k, v, beta, alpha, state=state0, chunk_size=7, out_layout="bthd"
+            )
+        with torch.enable_grad():
+            y_ref, st_ref = chunked_gated_delta_rule(
+                q.clone(), k.clone(), v.clone(), beta.clone(), alpha.clone(),
+                state=state0.clone(), chunk_size=7, out_layout="bthd",
+            )
+        self.assertLess((y_fast - y_ref).abs().max().item(), 1e-5)
+        self.assertLess((st_fast - st_ref).abs().max().item(), 1e-5)
+        for got, ref in zip((q, k, v, beta, alpha, state0), clones):
+            self.assertTrue(torch.equal(got, ref))
+
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

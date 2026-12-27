@@ -78,6 +78,17 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R14 已落地（同能力、零接口变化；MoE 单遍 token 分块降峰值 + Delta 分块推理临时量原地复用）
+
+> 仍保持锁定 `config.json`、参数量、对象、KV cache 完整历史语义与形状、显存/内存预算口径不变；没有新增内存/显存预算，也没有裁剪或改写 KV cache。训练与求梯度路径继续走原 out-of-place 自动微分，原地复用只在 `torch.no_grad()` 推理启用；`MoE.add_into_residual` 与 `chunked_gated_delta_rule` 接口保持不变。
+
+| # | 项 | 落点 | 结果 |
+|---|---|---|---|
+| R14-1 | **MoE 推理残差改为单遍 token 分块，消除整段 z/routed/路由索引缓冲** | `MoE.add_into_residual` 新增 `_INFER_CHUNK_TOKENS=4096`：每块内完整走「norm → router/top-k → down latent → 路由专家 → 共享专家 → up → 原地加回 residual」；先算共享专家并释放归一化块，再算 up，避免三份 `[L,hidden]` 同时驻留；不再预分配整段 `z`、`routed`、`w_buf`、`idx_buf` | 默认 170,929 上下文、fp16、latent=4096、top-87 粗估：单层 MoE 临时工作区峰值由约 **2.89 GiB 降到约 0.22 GiB（约 -2.67 GiB/层）**，不再同时存在两份 `[T,4096]` latent（各约 **1.30 GiB**）、路由索引/权重缓冲及 dispatch 排序数组。合成对照（hidden=256、latent=128、16 专家 top-4、T=65536、fp32）：峰值 RSS 增量 **487.9 -> 382.4 MiB（-21.6%）**，耗时 **2261 -> 1398 ms（约 1.62×）**；与 `x + moe(norm(x))` 数值最大误差 **0** |
+| R14-2 | **DeltaNet 分块推理块内临时矩阵原地复用** | `chunked_gated_delta_rule` 推理分支：`g` 原地 `clamp_min_/log_/cumsum_`；`g_prev` 用零张量直接拷贝前缀；`lmat`、`rhs`、`weights`、`out`、`scale` 均在新建块内缓冲上原地完成指数/缩放/加减；`lmat` 对角线原地 `+1` 后直接 `solve_triangular`（不再分配 `eye+lmat`）；state 由新算出的 `kw^T @ upd` 原地累加 `state*decay`。不修改调用方 q/k/v/beta/alpha/state，训练分支保持原公式 | 每 64-token 块少分配多份 `[B,H,L,L]` 与 `[B,H,L,Dv]` 级临时量（默认 H=32、L=64、Dv=128、fp16 约 **1.5–2 MiB/块**），48 个 Delta 层全部受益；合成 GatedDeltaNet 块（hidden=512、T=16384、fp32）峰值约 **348 -> 353 MiB**（噪声范围内）、耗时约 **1298 -> 1268 ms**，主要降低分配次数与瞬时峰值；单测验证推理输出与 grad 路径误差 <1e-5 且输入张量逐位未变 |
+
+**R14 验证**：76 项单测全部通过（新增 2 项：MoE `add_into_residual` 分块与整块参考/反向路径对照且复用原缓冲、Delta 分块推理与 grad 路径对照并校验输入不变）；`test_forward.py` 通过（145 个参数张量有梯度、30 步 loss 31.709 -> 0.000、多模态前向 OK）；参数统计仍为总参 **10028.63B**、纯文本激活 **877.99B**、含视觉/音频/MTP **880.27B**；`ported/bench_fast_paths.py` 10 组基准正常。与 R13 参考源码 `/tmp/modeling_fusion_r13.py` 对照：训练/求梯度 logits、loss、全部参数梯度最大误差 **0**，`inputs_embeds` 未被修改；默认 tiny 推理 logits 最大误差 **1.53e-5**、cache 最大误差 **3.58e-7**、decode logits 误差 **1.91e-6**；长分块路径（T=300、chunk=64）logits 最大误差 **1.53e-5**、cache **8.34e-7**、decode **1.91e-6**；KV cache 形状/历史长度/锁定配置/预算口径均未改动。
+
 ## 4. 2026-12-27 R13 已落地（同能力、零接口变化；推理原地 scan/conv、分块 norm1 与残差缓冲复用）
 
 > 仍保持锁定 `config.json`、参数量、对象、KV cache 完整历史语义与形状、显存/内存预算口径不变；没有新增内存/显存预算，也没有裁剪或改写 KV cache。原地/分块复用只在 `torch.no_grad()` 推理启用，训练与求梯度路径保持原 out-of-place 自动微分；`input_norm` 为可选参数，默认 `None` 完全兼容旧调用。
