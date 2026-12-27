@@ -81,5 +81,10 @@
   "kv_share_group_size": 2,
   "thinking_level": "中",
   "kv_cache_fp4": true,
-  "kv_fp4_group_size": 16
+  "kv_fp4_group_size": 16,
+  "hc_single_pass": true,
+  "situ_glu": true,
+  "situ_beta_gate": 4.0,
+  "situ_beta_up": 25.0,
+  "moe_quantile_balancing": true
 }

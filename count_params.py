@@ -98,11 +98,17 @@ def count(cfg: FusionConfig):
         streams = cfg.num_hidden_layers * (S * d)  # gates: Linear(d, S, bias=False)
         if cfg.hc_sinkhorn_iters > 0:
             streams += cfg.num_hidden_layers * (S * S * d + S * S)  # mix: Linear(d, S*S, bias=True)
-    total += vision + audio + streams
+    # Kimi K3 Block AttnRes：每层一个 D 维 pseudo-query + 一个最终 D 维 query
+    attn_res = 0
+    if getattr(cfg, "attn_res_block_size", 0) > 0:
+        attn_res = (cfg.num_hidden_layers + 1) * d
+    total += vision + audio + streams + attn_res
     parts["视觉 ViT（整体）"] = vision
     parts["音频编码器（整体）"] = audio
     if streams:
         parts["残差流/mHC（全部层）"] = streams
+    if attn_res:
+        parts["深度注意力残差 AttnRes"] = attn_res
     parts["MTP（2层）"] = mtp
 
     active = parts["索引器（全局共享1个）"]
@@ -113,7 +119,7 @@ def count(cfg: FusionConfig):
         + cfg.num_experts_per_tok * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
         + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
     )
-    active += per_moe_active * n_moe + dense * n_dense + streams
+    active += per_moe_active * n_moe + dense * n_dense + streams + attn_res
     active_all = active + vision + audio + mtp
     return total, active, active_all, parts, (n_mla, n_delta, n_mamba, n_moe, n_dense)
 

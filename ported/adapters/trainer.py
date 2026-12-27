@@ -111,6 +111,11 @@ class Trainer:
             else:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.clip_grad)
         self.optimizer.step()
+        # Kimi K3 Quantile Balancing：若模型启用 QB，用本步缓存的余量分布刷新路由 bias
+        for module in self.model.modules():
+            update_bias = getattr(module, "apply_quantile_balance", None)
+            if update_bias is not None:
+                update_bias()
         self.scheduler.step(self.global_step)
         lr = self.scheduler.get_last_lr()[0]
         avg_loss = loss_sum / self.cfg.grad_accum

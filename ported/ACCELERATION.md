@@ -3,6 +3,20 @@
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
 
+## 5. 2026-12-27 R25 已落地：Single-Pass mHC + Block AttnRes + SiTU-GLU + Quantile Balancing
+
+按“学习他们接上 AI 的代码”继续接入 DeepSeek-V4.1-Flash 与 Kimi K3 的下一批机制；**默认配置、锁定 10T / 4060 参数与预算文件不变**，全部为显式可选开关。
+
+| # | 机制 | 落点 | 实现与结果 |
+|---|---|---|---|
+| R25-1 | **DeepSeek-V4.1 Single-Pass mHC** | `FusionConfig.hc_single_pass=False`；`GatedResidualStreams.read(..., coeff=...)`、`write_single_pass()`、`merge(..., coeff=...)`；`FusionModel.forward` 维护跨层 `mhc_coeff` | 按论文移位：本块输入用上一层 `A_{l-1}`，写入时只对当前流一次 `H(X_l)` 得 `B_l/C_l/A_l`，首块用 one-hot 取流 0，最终用最后 `A` 归并。一次 H 替代原先读/写两次，不增参数；要求 `num_residual_streams>1` 且 `hc_sinkhorn_iters>0`，默认关闭 |
+| R25-2 | **Kimi K3 Block AttnRes** | `FusionConfig.attn_res_block_size=0`（推荐 12）、`attn_res_eps=1e-6`；`BlockAttnRes`（零初始化 per-layer pseudo-query + final_query，无权重 RMSNorm 深度 softmax）；`FusionModel` 维护 `[embedding, 已完成块摘要..., 当前 partial]` | 每 `block_size` 层把当前块部分和固化为摘要，深度状态从 O(L·d) 降到 O(N·d)（96 层/块 12 → 最多 9 个源）；与多流 mHC 互斥，当前仅支持 `loop_passes==1`；启用才新增 `(L+1)·d` 参数，默认关闭不增参数 |
+| R25-3 | **Kimi K3 SiTU-GLU** | `situ_glu_activation()`；`FusionConfig.situ_glu=False, situ_beta_gate=4.0, situ_beta_up=25.0`；`Expert` 稠密/MoE/共享专家统一接入 | `β1 tanh(g/β1)σ(g) ⊙ β2 tanh(u/β2)`，fp32 计算再转回输入 dtype，输出有界 `|y|≤100`，原点附近近似 SwiGLU；不增参数，与 `moe_relu2` 互斥 |
+| R25-4 | **Kimi K3 Quantile Balancing** | `FusionConfig.moe_quantile_balancing=False`；`MoE.forward` 用带 bias 分数选 top-k、用原始 sigmoid 分数算权重；缓存 `_qb_scores/_qb_cutoff`；`apply_quantile_balance()`、`quantile_balance_bias_update()`；`Trainer.train_step` 在优化器更新后调用 | 用 `headroom=scores-cutoff` 的 `1-k/n` 分位点取负并去均值直接解出 bias，下一步生效、推理冻结；不增参数。单测验证更新后 bias 均值为 0、零 bias 时与默认路由等价、训练步自动刷新 |
+| R25-5 | **配置与测试** | `config_capability.json` 追加 `hc_single_pass=true, situ_glu=true, situ_beta_gate=4.0, situ_beta_up=25.0, moe_quantile_balancing=true`；`ported/recipes/r15_capability_switches.json` 新增 4 个开关条目；`count_params.py` 支持可选 AttnRes 参数 | 新增 `TestR25SinglePassAttnResKimi` 4 项：Single-Pass 移位/生成一致/与 mHC 联动、SiTU-GLU 公式/有界/互斥、Quantile Balancing 公式/路由/Trainer 接入、AttnRes 均匀深度混合/cache/no-cache 生成/反传/互斥 |
+
+**R25 验证**：`python3 -m unittest discover -s ported/tests -q` **101 项全部通过**；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度参数、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 正常；`count_params.py config.json` → **10028.63B / 877.99B / 880.27B**，`config_capability.json` → **10028.65B / 878.01B / 880.29B**（新开关均不增参数；AttnRes 默认关闭）；未修改 `config.json`、`config_ollama_4060.json`、`config_4060_8g.json`、`config_hybrid_4060_16g.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。
+
 ## 1. 结构级（模型自带，最值得搬）
 
 | 招 | 代表 | 做法 | 公开收益 | QW 现状 |

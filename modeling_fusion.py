@@ -231,6 +231,19 @@ class FusionConfig:
     # DeepSeek-V4.1 / GLM-5.3 mHC：多流读取时用 Sinkhorn 约束的动态混合矩阵（0 表示沿用普通门控残差）
     hc_sinkhorn_iters: int = 0
     hc_eps: float = 1e-6
+    # DeepSeek-V4.1-Flash Single-Pass mHC：本块输入使用上一层产生的 A_{l-1}，
+    # 本层只对当前残差流做一次 H(X_l) 得到下一层 A_l/B_l/C_l；默认关闭，需配合 mHC。
+    hc_single_pass: bool = False
+    # Kimi K3 Block AttnRes：深度维 attention residual，每 block_size 层汇总为一块；
+    # 0 关闭；启用时与多流 mHC 互斥（两者都替换残差路径）。
+    attn_res_block_size: int = 0
+    attn_res_eps: float = 1e-6
+    # Kimi K3 Stable LatentMoE：SiTU-GLU 平滑有界激活（β1 tanh(g/β1)σ(g) · β2 tanh(u/β2)）
+    situ_glu: bool = False
+    situ_beta_gate: float = 4.0
+    situ_beta_up: float = 25.0
+    # Kimi K3 Quantile Balancing：用余量分位数直接解出下一轮路由 bias（bias 只影响 top-k 选择）
+    moe_quantile_balancing: bool = False
     # Qwen4-35B-A3B：PLE 每层 n-gram 嵌入（0 关闭；ple_layers 指定层号）
     ple_vocab_size: int = 0
     ple_dim: int = 128
@@ -358,6 +371,22 @@ class FusionConfig:
             raise ValueError("hc_sinkhorn_iters must be >= 0")
         if self.hc_eps <= 0:
             raise ValueError("hc_eps must be > 0")
+        if self.hc_single_pass:
+            if self.num_residual_streams <= 1 or self.hc_sinkhorn_iters <= 0:
+                raise ValueError("hc_single_pass requires num_residual_streams > 1 and hc_sinkhorn_iters > 0")
+        if self.attn_res_block_size < 0:
+            raise ValueError("attn_res_block_size must be >= 0")
+        if self.attn_res_eps <= 0:
+            raise ValueError("attn_res_eps must be > 0")
+        if self.attn_res_block_size > 0:
+            if self.num_residual_streams > 1:
+                raise ValueError("attn_res_block_size is mutually exclusive with num_residual_streams > 1")
+            if self.loop_passes > 1:
+                raise ValueError("attn_res_block_size requires loop_passes == 1")
+        if self.situ_beta_gate <= 0 or self.situ_beta_up <= 0:
+            raise ValueError("situ_beta_gate and situ_beta_up must be > 0")
+        if self.situ_glu and self.moe_relu2:
+            raise ValueError("situ_glu and moe_relu2 are mutually exclusive")
         if self.qsa_block_topk > 0 and self.qsa_block_size < 2:
             raise ValueError("qsa_block_size must be >= 2 when qsa_block_topk > 0")
         if (self.index_candidate_block_size > 0) != (self.index_candidate_topk_blocks > 0):
@@ -2198,20 +2227,46 @@ class Mamba2Block(nn.Module):
 # 3) Latent MoE（Kimi）+ aux-free 路由（DeepSeek）+ shared expert
 # ---------------------------------------------------------------------------
 
+def situ_glu_activation(gate: torch.Tensor, up: torch.Tensor,
+                        beta_gate: float = 4.0, beta_up: float = 25.0) -> torch.Tensor:
+    """Kimi K3 SiTU-GLU：β1 tanh(g/β1)·σ(g) ⊙ β2 tanh(u/β2)。
+
+    在 fp32 中计算 tanh/sigmoid 再转回输入 dtype（与公开参考实现一致），
+    输出有界 |y| ≤ β1·β2，原点附近与 SwiGLU 一阶一致。
+    """
+    if beta_gate <= 0 or beta_up <= 0:
+        raise ValueError("situ betas must be > 0")
+    dtype = gate.dtype
+    g = gate.float()
+    u = up.float()
+    y = (float(beta_gate) * torch.tanh(g / float(beta_gate)) * torch.sigmoid(g))
+    y = y * (float(beta_up) * torch.tanh(u / float(beta_up)))
+    return y.to(dtype)
+
+
 class Expert(nn.Module):
     # 共享/稠密专家的输入是 [B,T,d]：长上下文推理按 token 维分块，避免 [B,T,inter]
     # 门控/中间激活整段展开；路由专家输入是 [tokens,d]（已是局部小组）保持原路径。
     _INFER_CHUNK_TOKENS = 4096
 
     def __init__(self, dim: int, inter: int, gate_floor: float = 0.0,
-                 non_gated_relu2: bool = False):
+                 non_gated_relu2: bool = False, situ_glu: bool = False,
+                 situ_beta_gate: float = 4.0, situ_beta_up: float = 25.0):
         super().__init__()
         self.w1 = nn.Linear(dim, inter, bias=False)
         self.w2 = nn.Linear(inter, dim, bias=False)
         self.non_gated_relu2 = bool(non_gated_relu2)
+        self.situ_glu = bool(situ_glu)
+        if self.situ_glu and self.non_gated_relu2:
+            raise ValueError("situ_glu and non_gated_relu2 are mutually exclusive")
+        self.situ_beta_gate = float(situ_beta_gate)
+        self.situ_beta_up = float(situ_beta_up)
         if not self.non_gated_relu2:
             self.w3 = nn.Linear(dim, inter, bias=False)
         self.gate_floor = float(gate_floor)
+
+    def _situ(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return situ_glu_activation(gate, up, self.situ_beta_gate, self.situ_beta_up)
 
     def _forward_inference(self, x):
         # 推理：激活/平方/乘门控全部原地写回同一份专家中间张量，并在 w2 前释放 w3x，
@@ -2223,6 +2278,12 @@ class Expert(nn.Module):
             h.pow_(2)
             return self.w2(h)
         gate = self.w1(x)
+        if self.situ_glu:
+            up = self.w3(x)
+            del x
+            h = self._situ(gate, up)
+            del gate, up
+            return self.w2(h)
         F.silu(gate, inplace=True)
         if self.gate_floor:
             gate.add_(self.gate_floor)
@@ -2241,6 +2302,12 @@ class Expert(nn.Module):
             torch.matmul(h, self.w2.weight.t(), out=out)
             return
         gate = self.w1(x)
+        if self.situ_glu:
+            up = self.w3(x)
+            h = self._situ(gate, up)
+            del gate, up
+            torch.matmul(h, self.w2.weight.t(), out=out)
+            return
         F.silu(gate, inplace=True)
         if self.gate_floor:
             gate.add_(self.gate_floor)
@@ -2280,6 +2347,8 @@ class Expert(nn.Module):
             if self.non_gated_relu2:
                 # Amazon Ergo：非门控 ReLU² FFN（约 50% 激活为精确 0，便于稀疏内核跳过）
                 return self.w2(F.relu(self.w1(x)).pow(2))
+            if self.situ_glu:
+                return self.w2(self._situ(self.w1(x), self.w3(x)))
             # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
             # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
             gate = F.silu(self.w1(x))
@@ -2309,17 +2378,24 @@ class MoE(nn.Module):
         self.register_buffer("router_bias", torch.zeros(self.n))
         self.down = nn.Linear(cfg.hidden_size, cfg.moe_latent_size, bias=False)
         self.expert_norm = bool(cfg.moe_expert_norm)
+        self.quantile_balancing = bool(cfg.moe_quantile_balancing)
+        self._qb_scores = None
+        self._qb_cutoff = None
         if self.expert_norm:
             # Ergo：每个路由专家输出独立 RMSNorm 后再乘每专家可学习缩放，防幅度大的专家支配加权和
             self.expert_scale = nn.Parameter(torch.ones(self.n, cfg.moe_latent_size))
+        expert_kwargs = dict(
+            gate_floor=cfg.gate_floor, non_gated_relu2=cfg.moe_relu2,
+            situ_glu=cfg.situ_glu, situ_beta_gate=cfg.situ_beta_gate,
+            situ_beta_up=cfg.situ_beta_up,
+        )
         self.experts = nn.ModuleList(
-            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, cfg.gate_floor,
-                    non_gated_relu2=cfg.moe_relu2)
+            [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, **expert_kwargs)
              for _ in range(self.n)]
         )
         self.up = nn.Linear(cfg.moe_latent_size, cfg.hidden_size, bias=False)
         self.shared = Expert(cfg.hidden_size, cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1),
-                             cfg.gate_floor, non_gated_relu2=cfg.moe_relu2)
+                             **expert_kwargs)
 
     # 长上下文推理按 token 块完整走完路由、专家与共享专家，避免为全序列同时保留
     # 多份 [T, latent] / [T, hidden] 级缓冲；块越大专家分组 GEMM 越集中。
@@ -2346,12 +2422,20 @@ class MoE(nn.Module):
             length = end - start
             r_c = flat[start:end]
             n_c = norm(r_c)
-            logits = self.router(n_c)
-            logits.sigmoid_()
-            logits.add_(self.router_bias)
-            w_c, idx_c = logits.topk(k, dim=-1)
-            w_c.div_(w_c.sum(-1, keepdim=True))
-            del logits
+            raw = self.router(n_c)
+            raw.sigmoid_()
+            if self.quantile_balancing:
+                selection = raw + self.router_bias
+                idx_c = selection.topk(k, dim=-1).indices
+                del selection
+                w_c = raw.gather(-1, idx_c)
+                del raw
+                w_c.div_(w_c.sum(-1, keepdim=True).clamp_min(1e-9))
+            else:
+                raw.add_(self.router_bias)
+                w_c, idx_c = raw.topk(k, dim=-1)
+                del raw
+                w_c.div_(w_c.sum(-1, keepdim=True))
             z_c = torch.matmul(n_c, self.down.weight.t())
             routed_c = self._dispatch_grouped(
                 z_c, idx_c.reshape(-1), w_c.reshape(-1), length
@@ -2375,21 +2459,66 @@ class MoE(nn.Module):
             del up
         return residual
 
+    def apply_quantile_balance(self) -> torch.Tensor:
+        """Kimi K3 Quantile Balancing：用最近一次训练前向的余量分布更新路由 bias。
+
+        bias 只影响下一轮 top-k 选择，不进入专家混合权重；推理时冻结。
+        """
+        if not self.quantile_balancing or self._qb_scores is None:
+            self._qb_scores = None
+            self._qb_cutoff = None
+            return self.router_bias
+        try:
+            from ported.adapters.losses import quantile_balance_bias_update
+            quantile_balance_bias_update(
+                self.router_bias, self._qb_scores, self._qb_cutoff, top_k=self.k
+            )
+        finally:
+            self._qb_scores = None
+            self._qb_cutoff = None
+        return self.router_bias
+
     def forward(self, x, **kwargs):
         b, t, d = x.shape
-        if torch.is_grad_enabled():
-            logits = torch.sigmoid(self.router(x)) + self.router_bias
+        if self.quantile_balancing:
+            # 原始 sigmoid 分数用于专家权重；带 bias 的分数只参与 top-k 选择。
+            raw = self.router(x)
+            if torch.is_grad_enabled():
+                raw = torch.sigmoid(raw)
+            else:
+                raw.sigmoid_()
+            selection = raw + self.router_bias
+            if self.k < self.n:
+                topv, idx = selection.topk(self.k + 1, dim=-1)
+                w = raw.gather(-1, idx[..., :self.k])
+                idx = idx[..., :self.k]
+                if torch.is_grad_enabled():
+                    self._qb_scores = raw.detach().reshape(-1, self.n)
+                    self._qb_cutoff = topv[..., self.k].detach().reshape(-1)
+            else:
+                idx = selection.topk(self.k, dim=-1).indices
+                w = raw.gather(-1, idx)
+                self._qb_scores = None
+                self._qb_cutoff = None
+            del raw, selection
+            if torch.is_grad_enabled():
+                w = w / w.sum(-1, keepdim=True).clamp_min(1e-9)
+            else:
+                w.div_(w.sum(-1, keepdim=True).clamp_min(1e-9))
         else:
-            # 推理原地 sigmoid/add，少一份 [B,T,E] 路由 logits 拷贝
-            logits = self.router(x)
-            logits.sigmoid_()
-            logits.add_(self.router_bias)
-        w, idx = logits.topk(self.k, dim=-1)
-        del logits  # 路由 logits [B,T,E] 不再需要，先释放再分配 latent/专家中间量
-        if torch.is_grad_enabled():
-            w = w / w.sum(-1, keepdim=True)
-        else:
-            w.div_(w.sum(-1, keepdim=True))
+            if torch.is_grad_enabled():
+                logits = torch.sigmoid(self.router(x)) + self.router_bias
+            else:
+                # 推理原地 sigmoid/add，少一份 [B,T,E] 路由 logits 拷贝
+                logits = self.router(x)
+                logits.sigmoid_()
+                logits.add_(self.router_bias)
+            w, idx = logits.topk(self.k, dim=-1)
+            del logits  # 路由 logits [B,T,E] 不再需要，先释放再分配 latent/专家中间量
+            if torch.is_grad_enabled():
+                w = w / w.sum(-1, keepdim=True)
+            else:
+                w.div_(w.sum(-1, keepdim=True))
         n_tok = b * t
         z = self.down(x).reshape(n_tok, self.down.out_features)
         routed = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
@@ -2578,7 +2707,9 @@ class FusionBlock(nn.Module):
         else:
             raise ValueError(self.attn_type)
         self.moe = (MoE(cfg) if cfg.moe_layers[layer_idx]
-                    else Expert(cfg.hidden_size, cfg.intermediate_size, cfg.gate_floor))
+                    else Expert(cfg.hidden_size, cfg.intermediate_size, cfg.gate_floor,
+                                situ_glu=cfg.situ_glu, situ_beta_gate=cfg.situ_beta_gate,
+                                situ_beta_up=cfg.situ_beta_up))
         self.engram = Engram(cfg) if layer_idx in cfg.engram_layer_ids else None
         self.ple = PerLayerEmbedding(cfg) if layer_idx in cfg.ple_layers and cfg.ple_vocab_size > 0 else None
 
@@ -2767,11 +2898,47 @@ class AudioEncoder(nn.Module):
 # 8) 主模型
 # ---------------------------------------------------------------------------
 
+class BlockAttnRes(nn.Module):
+    """Kimi K3 Block Attention Residuals 参考实现（深度维 softmax 混合）。
+
+    每层持有一个零初始化 pseudo-query w_l，对 ``[embedding, 已完成块摘要..., 当前块部分和]``
+    做无权重 RMSNorm 后的深度 softmax，再按权重混合原始表示；每 ``block_size`` 层把
+    当前块部分和固化成一个摘要，深度状态从 O(L·d) 降到 O(N·d)。零初始化时权重均匀。
+    """
+
+    def __init__(self, cfg: FusionConfig):
+        super().__init__()
+        self.block_size = int(cfg.attn_res_block_size)
+        if self.block_size < 1:
+            raise ValueError("attn_res_block_size must be >= 1")
+        self.eps = float(cfg.attn_res_eps)
+        self.pseudo_query = nn.Parameter(torch.zeros(cfg.num_hidden_layers, cfg.hidden_size))
+        self.final_query = nn.Parameter(torch.zeros(cfg.hidden_size))
+
+    def _mix(self, sources, query: torch.Tensor) -> torch.Tensor:
+        stacked = torch.stack(sources, dim=0)             # [N_src, B, T, D]
+        x = stacked.float()
+        # 参数无关 RMSNorm：只按每个 token 的均方根归一化，避免深层大范数垄断 softmax
+        norm = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        scores = torch.einsum("d,sbtd->sbt", query.float(), norm)
+        alpha = torch.softmax(scores, dim=0)               # [N_src, B, T]
+        out = torch.einsum("sbt,sbtd->btd", alpha, x)
+        return out.to(stacked.dtype)
+
+    def combine(self, sources, layer_idx: Optional[int] = None) -> torch.Tensor:
+        if not sources:
+            raise ValueError("AttnRes needs at least one residual source")
+        query = self.final_query if layer_idx is None else self.pseudo_query[layer_idx]
+        return self._mix(sources, query)
+
+
 class GatedResidualStreams(nn.Module):
     """Qwen4-35B-A3B 式多条残差流 + 门控残差。
 
     S=1 时完全旁路，不新增任何参数，保持与标准残差逐位等价。
     S>1 时每层从所有流门控聚合读出，再把该层输出写回轮转的目标流。
+    hc_single_pass=True 时按 DeepSeek-V4.1 Single-Pass mHC：本层输入消费上一层
+    产出的 A_{l-1}，写入时只对当前残差流做一次 H(X_l) 计算 B_l/C_l/A_l。
     """
 
     def __init__(self, cfg: FusionConfig):
@@ -2781,6 +2948,9 @@ class GatedResidualStreams(nn.Module):
         self.hc_sinkhorn_iters = int(cfg.hc_sinkhorn_iters) if self.enabled else 0
         self.hc_eps = float(cfg.hc_eps)
         self.hc_enabled = self.enabled and self.hc_sinkhorn_iters > 0
+        self.hc_single_pass = bool(cfg.hc_single_pass)
+        if self.hc_single_pass and not self.hc_enabled:
+            raise ValueError("hc_single_pass requires mHC (num_residual_streams > 1, hc_sinkhorn_iters > 0)")
         if self.enabled:
             self.gates = nn.ModuleList([
                 nn.Linear(cfg.hidden_size, self.num_streams, bias=False)
@@ -2835,9 +3005,12 @@ class GatedResidualStreams(nn.Module):
         streams[0] = x
         return streams
 
-    def read(self, streams: torch.Tensor, layer_idx: int) -> torch.Tensor:
+    def read(self, streams: torch.Tensor, layer_idx: int, coeff: Optional[torch.Tensor] = None) -> torch.Tensor:
         if not self.enabled:
             return streams
+        if self.hc_single_pass and coeff is not None:
+            # Single-Pass mHC：直接消费上一层算好的 A_{l-1}，本层不再重复读流算系数
+            return torch.einsum("sbtd,bts->btd", streams, coeff.to(dtype=streams.dtype))
         if self.hc_enabled:
             ref = streams.mean(dim=0)                                # [B,T,H]：所有流汇总后再算混合系数
             w = torch.sigmoid(self.gates[layer_idx](ref))             # [B,T,S]
@@ -2875,9 +3048,32 @@ class GatedResidualStreams(nn.Module):
         streams[target] = streams[target] + y
         return streams
 
-    def merge(self, streams: torch.Tensor) -> torch.Tensor:
+    def write_single_pass(self, streams: torch.Tensor, layer_idx: int, y: torch.Tensor):
+        """Single-Pass mHC 写入：一次 H(X_l) 得到 B_l/C_l/A_l，返回 (X_{l+1}, A_l)。"""
+        if not self.hc_single_pass:
+            raise RuntimeError("write_single_pass requires hc_single_pass=True")
+        b, t, _ = y.shape
+        s_count = self.num_streams
+        ref = streams.mean(dim=0)                                 # [B,T,H]
+        w = torch.sigmoid(self.gates[layer_idx](ref))             # [B,T,S]
+        if torch.is_grad_enabled():
+            w = torch.cat([torch.ones_like(w[..., :1]), w[..., 1:]], dim=-1)
+        else:
+            w[..., 0] = 1.0
+        c = w / w.sum(dim=-1, keepdim=True).clamp_min(float(self.hc_eps))
+        mix = self.hc_matrix(layer_idx, ref)                      # [B,T,S,S] 双随机
+        # A_l：本层读出流权重（供下一层输入混合）；C_l：把块输出分配到各流；B_l=mix 混合残差流
+        coeff_a = torch.einsum("bts,btsj->btj", w, mix)
+        # einsum 混合后的流为 [S,B,T,H]，随后按 C_l 把 y 写入所有流
+        out_streams = torch.einsum("btsj,sbtd->jbtd", mix, streams)
+        out_streams = out_streams + c.permute(2, 0, 1).unsqueeze(-1) * y.unsqueeze(0)
+        return out_streams, coeff_a
+
+    def merge(self, streams: torch.Tensor, coeff: Optional[torch.Tensor] = None) -> torch.Tensor:
         if not self.enabled:
             return streams
+        if self.hc_single_pass and coeff is not None:
+            return torch.einsum("sbtd,bts->btd", streams, coeff.to(dtype=streams.dtype))
         return streams.sum(dim=0)
 
 
@@ -2895,6 +3091,8 @@ class FusionModel(nn.Module):
             FusionBlock(cfg, i, shared) for i in range(cfg.num_hidden_layers)
         ])
         self.streams = GatedResidualStreams(cfg)
+        # Kimi K3 Block AttnRes：可选深度注意力残差（默认关闭，与多流 mHC 互斥）
+        self.attn_res = BlockAttnRes(cfg) if cfg.attn_res_block_size > 0 else None
         # Inkling 2 Mini：中间层循环执行时把上一遍的输出作为门控消息送回本层
         self.loop_gates = nn.ModuleList([
             nn.Linear(cfg.hidden_size, 1, bias=False)
@@ -2973,6 +3171,8 @@ class FusionModel(nn.Module):
         if budget < 0:
             raise ValueError("thinking_budget_tokens must be >= 0")
         effective_passes = self.cfg.loop_passes_for_thinking(level)
+        if self.attn_res is not None and effective_passes > 1:
+            raise ValueError("attn_res_block_size currently supports loop_passes == 1 only")
         schedule = self.cfg.execution_schedule(loop_passes=effective_passes)
         cache = past_key_values if past_key_values is not None else (
             KVCache(len(schedule), kv_fp4=self.cfg.kv_cache_fp4,
@@ -3010,6 +3210,13 @@ class FusionModel(nn.Module):
         cos, sin = self.rotary(pos)
         past_ids = cache.last_ids if (cache is not None and seen > 0) else None
         streams = self.streams.init(x)
+        mhc_coeff = None
+        if self.streams.hc_single_pass:
+            # 首块没有上一层 A：用 one-hot 取 0 号流（初始只有流 0 承载 embedding）
+            mhc_coeff = x.new_zeros((b, t, self.streams.num_streams))
+            mhc_coeff[..., 0] = 1.0
+        attn_blocks = [x] if self.attn_res is not None else None
+        attn_partial = None
         loop_prev = {}
         loop_reuse_cache = {}
         shared_kv = {}
@@ -3045,7 +3252,14 @@ class FusionModel(nn.Module):
             if (self.cfg.loop_reuse_index and layer.attn_type == "mla"
                     and layer_idx in loop_reuse_cache):
                 reuse_sparse = loop_reuse_cache[layer_idx]
-            x_in = self.streams.read(streams, layer_idx)
+            if self.attn_res is not None:
+                attn_sources = attn_blocks + ([attn_partial] if attn_partial is not None else [])
+                x_in = self.attn_res.combine(attn_sources, layer_idx=layer_idx)
+            else:
+                x_in = self.streams.read(
+                    streams, layer_idx,
+                    coeff=mhc_coeff if self.streams.hc_single_pass else None,
+                )
             if self.loop_gates is not None and layer_idx in loop_prev:
                 # 门控消息 m = sigmoid(g·h_prev) * h_prev，只在同一层重复执行时消费
                 prev = loop_prev[layer_idx]
@@ -3065,7 +3279,15 @@ class FusionModel(nn.Module):
                 y = prev + g * (y - prev)
             if self.loop_gates is not None or self.loop_update_gates is not None:
                 loop_prev[layer_idx] = y
-            streams = self.streams.write(streams, layer_idx, y)
+            if self.attn_res is not None:
+                attn_partial = y if attn_partial is None else attn_partial + y
+                if (exec_idx + 1) % self.attn_res.block_size == 0:
+                    attn_blocks.append(attn_partial)
+                    attn_partial = None
+            elif self.streams.hc_single_pass:
+                streams, mhc_coeff = self.streams.write_single_pass(streams, layer_idx, y)
+            else:
+                streams = self.streams.write(streams, layer_idx, y)
             if is_shared_anchor:
                 last_reuse = getattr(layer.attn, "_last_reuse_mask", None)
             if (self.cfg.loop_reuse_index and layer.attn_type == "mla"
@@ -3085,7 +3307,13 @@ class FusionModel(nn.Module):
                     attn._last_k_plain = None
                     attn._last_v_plain = None
             shared_kv.clear()
-        x = self.streams.merge(streams)
+        if self.attn_res is not None:
+            final_sources = attn_blocks + ([attn_partial] if attn_partial is not None else [])
+            x = self.attn_res.combine(final_sources, layer_idx=None)
+        else:
+            x = self.streams.merge(
+                streams, coeff=mhc_coeff if self.streams.hc_single_pass else None
+            )
 
         if cache is not None:
             cache.seen = seen + t

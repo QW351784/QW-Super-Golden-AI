@@ -8,6 +8,10 @@
 | MLA / CSA2 / Engram / Hyper-Connections / DSpark / aux-free 路由 / FP4 KV（890 B/token） / 并行工具调用与 CUA Agent 轨迹 | DeepSeek-V4.1-Flash-1214 | MIT | `modeling_fusion.py`、`ported/adapters/losses.py`、`ported/adapters/speculative.py`、`ported/recipes/data_mix.json` |
 | E2M1 FP4 主 KV cache（packed uint8 + 每 16 通道 FP16 scale，读取反量化） | DeepSeek-V4.1-Flash（FP4 KV 机制） | MIT | `modeling_fusion.py::fp4_quantize/fp4_dequantize/_cache_append_fp4`、`KVCache(kv_fp4=...)` |
 | 自投机单模型草稿头（共享目标 lm_head，rank-256 Markov 偏置，无独立 draft KV） | ZAYA1.5-8B-Diffusion（Zyphra，Apache-2.0） | Apache-2.0（机制参考） | `ported/adapters/speculative.py::ZayaSelfSpeculativeHead`、`modeling_fusion.py::FusionModel.generate_self_speculative` |
+| Single-Pass mHC（本层消费上一层 A_{l-1}，一次 H(X_l) 得 B_l/C_l/A_l） | DeepSeek-V4.1-Flash-1214（Mega-mHC） | MIT | `modeling_fusion.py::GatedResidualStreams.write_single_pass/merge`、`FusionConfig.hc_single_pass` |
+| Block Attention Residuals（深度维 pseudo-query + RMSNorm softmax，块摘要 O(Nd)） | Kimi K3（MoonshotAI） | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::BlockAttnRes`、`FusionConfig.attn_res_block_size` |
+| SiTU-GLU 平滑有界门控激活（β1 tanh(g/β1)σ(g) ⊙ β2 tanh(u/β2)） | Kimi K3 Stable LatentMoE | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::situ_glu_activation`、`Expert(situ_glu=...)` |
+| Quantile Balancing（余量 (1-k/n) 分位点直接更新路由 bias） | Kimi K3 Stable LatentMoE | Kimi K3 License（自定义，机制参考） | `ported/adapters/losses.py::quantile_balance_bias_update`、`MoE.apply_quantile_balance`、`Trainer.train_step` |
 | Latent MoE / KDA 门控 + 仓库级代码编辑/PR 质量 | Kimi-K3 / Kimi-K3.1 Pro | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/`、`ported/vendor/Kimi-K3` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Loop Transformer（中段 28 层执行两遍，存储层数不变）+ 每 4 层共享 DSA top-k + DFlash2/MTP | GLM-5.4 | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_start_layer/loop_passes`、`index_reuse_enabled`）、`ported/adapters/speculative.py` |

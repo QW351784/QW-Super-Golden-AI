@@ -15,14 +15,19 @@ from modeling_fusion import (
     THINKING_LEVELS,
     AudioConfig,
     AudioEncoder,
+    BlockAttnRes,
     DSIndexer,
+    Expert,
     FusionConfig,
     FusionModel,
+    GatedResidualStreams,
     KVCache,
+    MoE,
     PrefixKVCache,
     _cache_append,
     fp4_quantize,
     fp4_dequantize,
+    situ_glu_activation,
     normalize_thinking_level,
     thinking_level_spec,
     audit_embedding_rows,
@@ -49,6 +54,7 @@ from ported.adapters import (
     Trainer,
     WSDScheduler,
     aux_free_bias_update,
+    quantile_balance_bias_update,
     distillation_loss,
     make_dataloader,
     moe_load_stats,
@@ -1229,6 +1235,189 @@ class TestR24Fp4KvAndSelfSpec(unittest.TestCase):
         self.assertIsNone(base.self_spec_head)
         with self.assertRaises(ValueError):
             base.generate_self_speculative(ids, max_new_tokens=2)
+
+
+class TestR25SinglePassAttnResKimi(unittest.TestCase):
+    def _tiny_cfg(self, **overrides):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_single_pass_mhc_and_shifting(self):
+        bad = self._tiny_cfg(hc_single_pass=True)
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad.__dict__)
+        cfg = self._tiny_cfg(num_residual_streams=4, hc_sinkhorn_iters=4,
+                             hc_single_pass=True)
+        torch.manual_seed(0)
+        model = FusionModel(cfg).eval()
+        self.assertTrue(model.streams.hc_single_pass)
+        ids = torch.randint(0, cfg.vocab_size, (1, 9))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=3, use_cache=True)
+            plain = model.generate(ids, max_new_tokens=3, use_cache=False)
+            out = model(input_ids=ids, use_cache=True)
+        self.assertTrue(torch.equal(cached, plain))
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+        # 显式验证 read 消费上一层 A，write_single_pass 返回下一层 A；shape/数值有限
+        g = model.streams
+        streams = torch.randn(4, 1, 3, cfg.hidden_size)
+        coeff = torch.softmax(torch.randn(1, 3, 4), dim=-1)
+        read = g.read(streams, 0, coeff=coeff)
+        manual = torch.einsum("sbtd,bts->btd", streams, coeff)
+        self.assertTrue(torch.allclose(read, manual, atol=1e-6))
+        merged = g.merge(streams, coeff=coeff)
+        self.assertTrue(torch.allclose(merged, manual, atol=1e-6))
+        new_streams, next_coeff = g.write_single_pass(
+            streams, 0, torch.randn(1, 3, cfg.hidden_size)
+        )
+        self.assertEqual(tuple(new_streams.shape), tuple(streams.shape))
+        self.assertEqual(tuple(next_coeff.shape), (1, 3, 4))
+        self.assertTrue(torch.isfinite(new_streams).all())
+        self.assertTrue(torch.isfinite(next_coeff).all())
+        # 能力配置联动开启 Single-Pass/SiTU/QB，且不改变锁定配置
+        cap = FusionConfig.from_json(str(ROOT / "config_capability.json"))
+        self.assertTrue(cap.hc_single_pass)
+        self.assertTrue(cap.situ_glu)
+        self.assertTrue(cap.moe_quantile_balancing)
+        base = FusionConfig.from_json(str(ROOT / "config.json"))
+        self.assertFalse(base.hc_single_pass)
+
+    def test_situ_glu_formula_bounds_and_expert(self):
+        gate = torch.tensor([[-2.0, -0.3, 0.0, 0.7, 3.0]])
+        up = torch.tensor([[1.5, -1.0, 0.2, 4.0, -3.0]])
+        beta_g, beta_u = 4.0, 25.0
+        manual = (
+            beta_g * torch.tanh(gate / beta_g) * torch.sigmoid(gate)
+            * (beta_u * torch.tanh(up / beta_u))
+        )
+        got = situ_glu_activation(gate, up, beta_g, beta_u)
+        self.assertTrue(torch.allclose(got, manual, atol=1e-6))
+        extreme = situ_glu_activation(
+            torch.full((2, 8), 1000.0), torch.full((2, 8), -1000.0)
+        )
+        self.assertLessEqual(float(extreme.abs().max()), beta_g * beta_u + 1e-3)
+        torch.manual_seed(1)
+        e_plain = Expert(16, 32)
+        e_situ = Expert(16, 32, situ_glu=True, situ_beta_gate=4.0, situ_beta_up=25.0)
+        self.assertEqual(set(e_plain.state_dict()), set(e_situ.state_dict()))
+        x = torch.randn(2, 5, 16)
+        y = e_situ(x)
+        self.assertEqual(tuple(y.shape), (2, 5, 16))
+        self.assertTrue(torch.isfinite(y).all())
+        # 配置冲突与非线性参数校验
+        bad = self._tiny_cfg(situ_glu=True, moe_relu2=True)
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad.__dict__)
+        bad2 = self._tiny_cfg(situ_glu=True, situ_beta_gate=0.0)
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad2.__dict__)
+        # FusionModel 推理/训练与 cache/no-cache 一致
+        cfg = self._tiny_cfg(situ_glu=True)
+        torch.manual_seed(2)
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 8))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=2, use_cache=True)
+            plain = model.generate(ids, max_new_tokens=2, use_cache=False)
+        self.assertTrue(torch.equal(cached, plain))
+
+    def test_quantile_balancing_router_bias_and_trainer_hook(self):
+        torch.manual_seed(3)
+        scores = torch.randn(64, 6)
+        # 与显式公式对照（cutoff 由初始 0 bias 的 scores+bias 现算）
+        cutoff = scores.topk(3, dim=-1).values[:, 2]
+        headroom = scores - cutoff[:, None]
+        raw_bias = -torch.quantile(headroom, 1.0 - 2 / 6, dim=0)
+        expected = raw_bias - raw_bias.mean()
+        bias = torch.zeros(6)
+        quantile_balance_bias_update(bias, scores, top_k=2)
+        self.assertAlmostEqual(float(bias.mean()), 0.0, places=6)
+        self.assertGreater(float(bias.abs().sum()), 1e-6)
+        self.assertTrue(torch.allclose(bias, expected, atol=1e-5))
+
+        cfg = self._tiny_cfg(moe_quantile_balancing=True)
+        torch.manual_seed(4)
+        moe = MoE(cfg).train()
+        x = torch.randn(2, 5, cfg.hidden_size)
+        y = moe(x)
+        self.assertEqual(tuple(y.shape), (2, 5, cfg.hidden_size))
+        self.assertIsNotNone(moe._qb_scores)
+        self.assertEqual(tuple(moe._qb_scores.shape), (10, cfg.n_routed_experts))
+        self.assertEqual(tuple(moe._qb_cutoff.shape), (10,))
+        before = moe.router_bias.detach().clone()
+        moe.apply_quantile_balance()
+        self.assertIsNone(moe._qb_scores)
+        self.assertAlmostEqual(float(moe.router_bias.mean()), 0.0, places=6)
+        self.assertGreater(float((moe.router_bias - before).abs().sum()), 1e-6)
+        # 零 bias 时 QB 路由与默认路由等价（selection 用 raw，权重也用 raw）
+        cfg_qb = self._tiny_cfg(moe_quantile_balancing=True)
+        cfg_plain = self._tiny_cfg(moe_quantile_balancing=False)
+        torch.manual_seed(5)
+        m_qb = MoE(cfg_qb).eval()
+        m_plain = MoE(cfg_plain).eval()
+        m_plain.load_state_dict(m_qb.state_dict())
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(m_qb(x), m_plain(x), atol=1e-6))
+        # Trainer 训练步后自动刷新 router_bias（证明 QB 已接到训练循环）
+        torch.manual_seed(6)
+        model = FusionModel(self._tiny_cfg(moe_quantile_balancing=True))
+        ds = SyntheticTokenDataset(vocab_size=model.cfg.vocab_size, seq_len=8, size=8, seed=2)
+        loader = make_dataloader(ds, batch_size=2, shuffle=False)
+        with tempfile.TemporaryDirectory() as td:
+            tcfg = TrainConfig(lr=1e-3, total_steps=1, warmup_steps=0, stable_steps=0,
+                               log_every=0, device="cpu")
+            tr = Trainer(model, loader, tcfg)
+            tr.train_step(iter(loader))
+        changed = [m.router_bias for m in model.modules()
+                   if isinstance(m, MoE) and float(m.router_bias.abs().sum()) > 0]
+        self.assertTrue(changed)
+
+    def test_block_attnres_uniform_mix_and_generation(self):
+        cfg = self._tiny_cfg(attn_res_block_size=2)
+        torch.manual_seed(7)
+        model = FusionModel(cfg).eval()
+        self.assertIsInstance(model.attn_res, BlockAttnRes)
+        self.assertIn("attn_res.pseudo_query", model.state_dict())
+        self.assertEqual(tuple(model.attn_res.pseudo_query.shape),
+                         (cfg.num_hidden_layers, cfg.hidden_size))
+        # 零初始化 pseudo-query → 深度 softmax 均匀，两个源返回算术平均
+        a = torch.randn(1, 3, cfg.hidden_size)
+        b = torch.randn(1, 3, cfg.hidden_size)
+        mixed = model.attn_res.combine([a, b], layer_idx=0)
+        self.assertTrue(torch.allclose(mixed, (a + b) / 2, atol=1e-6))
+        final_mixed = model.attn_res.combine([a, b], layer_idx=None)
+        self.assertTrue(torch.allclose(final_mixed, (a + b) / 2, atol=1e-6))
+        ids = torch.randint(0, cfg.vocab_size, (1, 9))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=3, use_cache=True)
+            plain = model.generate(ids, max_new_tokens=3, use_cache=False)
+            out = model(input_ids=ids, use_cache=True)
+        self.assertTrue(torch.equal(cached, plain))
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+        # 训练反传能到达 pseudo-query 参数
+        model.train()
+        out = model(input_ids=ids, labels=ids)
+        out["loss"].backward()
+        self.assertIsNotNone(model.attn_res.pseudo_query.grad)
+        self.assertTrue(torch.isfinite(model.attn_res.pseudo_query.grad).all())
+        # 与多流 mHC 互斥 + 多遍 Loop 暂不支持
+        bad = self._tiny_cfg(attn_res_block_size=2, num_residual_streams=4,
+                             hc_sinkhorn_iters=4)
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad.__dict__)
+        bad2 = self._tiny_cfg(attn_res_block_size=2, loop_start_layer=0,
+                              loop_end_layer=2, loop_passes=2)
+        with self.assertRaises(ValueError):
+            FusionConfig(**bad2.__dict__)
+        # 默认关闭不增加 AttnRes 参数
+        base = FusionModel(FusionConfig.from_json(str(ROOT / "config_tiny.json")))
+        self.assertIsNone(base.attn_res)
+        self.assertFalse(any(k.startswith("attn_res.") for k in base.state_dict()))
 
 
 if __name__ == "__main__":

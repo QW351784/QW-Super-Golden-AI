@@ -1,5 +1,5 @@
 {
-  "title": "R15–R24 能力开关：mHC 流形约束残差流 + 音频 4 帧 patch 压缩 + CSA2 候选块 + 五档深度思考 + 跨层 KV 复用 + FP4 KV + ZAYA 自投机",
+  "title": "R15–R25 能力开关：mHC 单趟 + AttnRes + SiTU-GLU + Quantile Balancing + 音频 patch + CSA2 + 五档思考 + 跨层 KV + FP4 KV + ZAYA 自投机",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -84,7 +84,45 @@
       "status": "implemented_optional_r24",
       "source": "ZAYA1.5-8B-Diffusion single-forward self-speculative (Apache-2.0)",
       "note": "共享目标 lm_head 与隐状态的块草稿头，markov_rank=256；不建独立 draft KV cache；generate_self_speculative() 精确贪心验证，输出与 greedy generate 一致；默认 0 关闭不增参数"
+    },
+    "mhc_single_pass_r25": {
+      "config": {
+        "num_residual_streams": 4,
+        "hc_sinkhorn_iters": 20,
+        "hc_single_pass": true
+      },
+      "status": "implemented_optional_r25",
+      "source": "DeepSeek-V4.1-Flash-1214 Single-Pass mHC (Mega-mHC)",
+      "note": "本层输入使用上一层 A_{l-1}，写入时只对当前残差流一次计算 B_l/C_l/A_l；不增参数，默认 false 保持多趟 mHC；需 num_residual_streams>1 且 hc_sinkhorn_iters>0"
+    },
+    "attn_res_block_depth": {
+      "config": {
+        "num_residual_streams": 1,
+        "attn_res_block_size": 12,
+        "attn_res_eps": 1e-06
+      },
+      "status": "implemented_optional_r25",
+      "source": "Kimi K3 Block Attention Residuals",
+      "note": "每 block_size 层汇总为一个深度块摘要，每层零初始化 pseudo-query 对 [embedding, 已完成块..., 当前部分和] 做 RMSNorm 深度 softmax；状态 O(Ld)->O(Nd)；与多流 mHC 互斥，默认 0 关闭不增参数"
+    },
+    "situ_glu": {
+      "config": {
+        "situ_glu": true,
+        "situ_beta_gate": 4.0,
+        "situ_beta_up": 25.0
+      },
+      "status": "implemented_optional_r25",
+      "source": "Kimi K3 Stable LatentMoE SiTU-GLU",
+      "note": "β1 tanh(g/β1)σ(g) ⊙ β2 tanh(u/β2)，fp32 计算，输出有界 |y|≤100；不增参数；与 moe_relu2 互斥"
+    },
+    "moe_quantile_balancing": {
+      "config": {
+        "moe_quantile_balancing": true
+      },
+      "status": "implemented_optional_r25",
+      "source": "Kimi K3 Quantile Balancing",
+      "note": "bias 只参与 top-k 选择，专家权重用原始 sigmoid 分数；训练后 Trainer 调用 MoE.apply_quantile_balance() 用余量 (1-k/n) 分位点直接刷新 router_bias 并去均值；推理冻结 bias；不增参数"
     }
   },
-  "ready_config": "config_capability.json（启用 mHC/音频 patch/候选块/五档思考 Loop/跨层 KV 复用/FP4 KV 的 10T 能力实验配置；自投机草稿头默认 0 关闭；锁定 config.json 不变）"
+  "ready_config": "config_capability.json（启用 mHC Single-Pass/音频 patch/候选块/五档思考 Loop/跨层 KV 复用/FP4 KV/SiTU-GLU/Quantile Balancing；AttnRes 与自投机默认关闭；锁定 config.json 不变）"
 }

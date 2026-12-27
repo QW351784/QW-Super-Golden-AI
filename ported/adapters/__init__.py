@@ -5,6 +5,7 @@ from .data import SyntheticTokenDataset, PackedTokenDataset, make_dataloader
 from .losses import (
     distillation_loss,
     aux_free_bias_update,
+    quantile_balance_bias_update,
     moe_load_stats,
     token_budget_penalty,
     modality_loss_weights,
@@ -55,6 +56,7 @@ __all__ = [
     "make_dataloader",
     "distillation_loss",
     "aux_free_bias_update",
+    "quantile_balance_bias_update",
     "moe_load_stats",
     "token_budget_penalty",
     "modality_loss_weights",

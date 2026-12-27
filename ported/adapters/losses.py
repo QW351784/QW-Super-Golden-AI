@@ -48,6 +48,40 @@ def aux_free_bias_update(
     return bias
 
 
+def quantile_balance_bias_update(
+    bias: torch.Tensor,
+    scores: torch.Tensor,
+    cutoff: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+) -> torch.Tensor:
+    """Kimi K3 Quantile Balancing：用余量分位数直接解出下一轮路由 bias。
+
+    - scores: [m, n] 原始 router 分数（不带 bias）；
+    - cutoff: [m] 当前带 bias 分数中第 k+1 大值（准入阈值）；未提供时由 scores+bias 现算；
+    - 目标负载 q=mk/n，bias 取 headroom=scores-cutoff 的 (1-k/n) 分位数取负并去均值；
+    - bias 只用于下一轮 top-k 选择，不参与专家混合权重；本函数原地更新并返回 bias。
+    """
+    if bias.numel() != scores.shape[-1]:
+        raise ValueError("bias and scores must have the same number of experts")
+    n = int(scores.shape[-1])
+    k = int(top_k)
+    if k < 1 or k >= n:
+        return bias
+    raw = scores.detach().float()
+    if cutoff is None:
+        selection = raw + bias.detach().float().view(1, -1)
+        cutoff_f = selection.topk(k + 1, dim=-1).values[..., k]
+    else:
+        cutoff_f = cutoff.detach().float().reshape(-1)
+    headroom = raw - cutoff_f.reshape(-1, 1)
+    quantile = 1.0 - (k / n)
+    raw_bias = -torch.quantile(headroom, quantile, dim=0)
+    new_bias = raw_bias - raw_bias.mean()
+    with torch.no_grad():
+        bias.copy_(new_bias.to(dtype=bias.dtype, device=bias.device))
+    return bias
+
+
 def moe_load_stats(router_logits: torch.Tensor, top_k: int = 1):
     """返回 load/importance/entropy/z_loss，供日志和负载均衡损失使用。"""
     if router_logits.ndim != 2:
