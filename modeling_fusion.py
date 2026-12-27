@@ -413,6 +413,113 @@ class KVCache:
         self.seen = 0
         self.last_ids = None
 
+    def snapshot(self) -> dict:
+        """返回紧凑、独立的前缀缓存快照（只复制有效张量，不带解码缓冲区）。
+
+        快照可交给 PrefixKVCache 复用到相同前缀；后续对原 cache 或恢复出的 cache
+        继续追加/解码都不会改写快照，也不会保留整段缓冲区视图。
+        """
+        layers = []
+        for layer in self.layers:
+            snap = {}
+            for key, value in layer.items():
+                # _k_buf/_v_buf/_idx_k_buf 及 _k_aug/_v_aug 是解码加速用的容量/视图别名，
+                # 恢复时由 _cache_append 按需重建；只需保存有效键（k/v/idx_k/state/conv_tail）。
+                if key.startswith("_"):
+                    continue
+                snap[key] = value.detach().clone() if isinstance(value, torch.Tensor) else value
+            layers.append(snap)
+        last_ids = self.last_ids
+        return {
+            "layers": layers,
+            "seen": int(self.seen),
+            "last_ids": None if last_ids is None else last_ids.detach().clone(),
+        }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict) -> "KVCache":
+        """从 snapshot() 恢复一份独立可写的 KVCache（快照本身不被修改）。"""
+        layers = snapshot.get("layers", [])
+        cache = cls(len(layers))
+        cache.seen = int(snapshot.get("seen", 0))
+        last_ids = snapshot.get("last_ids")
+        cache.last_ids = None if last_ids is None else last_ids.detach().clone()
+        for dst, src in zip(cache.layers, layers):
+            for key, value in src.items():
+                dst[key] = value.detach().clone() if isinstance(value, torch.Tensor) else value
+        return cache
+
+
+class PrefixKVCache:
+    """单模型前缀 KV 缓存（参考实现）：按最长公共前缀复用已 prefill 的 KV/状态。
+
+    典型用法：系统提示词只 prefill 一次，``model.prefill_prefix(system_ids)`` 得到条目，
+    ``cache.put(entry)`` 后在同一模型的 ``generate(..., prefix_cache=cache)`` 中，
+    重复前缀只处理新增后缀，完整历史语义与逐 token KV 一致。缓存不跨模型权重共享；
+    条目按 ``execution_schedule()`` 区分，避免五档思考/循环调度不一致时错误复用。
+    """
+
+    def __init__(self, max_entries: int = 8):
+        if int(max_entries) < 1:
+            raise ValueError("max_entries must be >= 1")
+        self.max_entries = int(max_entries)
+        self.entries = []
+
+    def put(self, entry: dict):
+        if "tokens" not in entry or "snapshot" not in entry:
+            raise ValueError("entry needs tokens and snapshot")
+        tokens = entry["tokens"]
+        if tokens.dim() != 2:
+            raise ValueError("prefix tokens must be [B,T]")
+        tokens = tokens.detach().clone()
+        schedule = tuple(entry.get("schedule", ()))
+        self.entries = [
+            e for e in self.entries
+            if not (e["schedule"] == schedule and e["tokens"].shape == tokens.shape
+                    and torch.equal(e["tokens"], tokens))
+        ]
+        self.entries.append({
+            "tokens": tokens,
+            "snapshot": entry["snapshot"],
+            "schedule": schedule,
+        })
+        if len(self.entries) > self.max_entries:
+            self.entries = self.entries[-self.max_entries:]
+        return self
+
+    def match(self, tokens: torch.Tensor, schedule=None, max_prefix: Optional[int] = None):
+        """返回 (entry, matched_len)：匹配所有 batch 行都一致的最长前缀。"""
+        if tokens.dim() != 2:
+            raise ValueError("tokens must be [B,T]")
+        limit_cap = tokens.shape[1] if max_prefix is None else min(int(max_prefix), tokens.shape[1])
+        if limit_cap <= 0:
+            return None, 0
+        sched = None if schedule is None else tuple(schedule)
+        best, best_len = None, 0
+        for entry in self.entries:
+            if sched is not None and entry["schedule"] != sched:
+                continue
+            et = entry["tokens"]
+            if et.shape[0] != tokens.shape[0]:
+                continue
+            limit = min(limit_cap, et.shape[1], tokens.shape[1])
+            if limit <= 0:
+                continue
+            eq = (et[:, :limit] == tokens[:, :limit]).all(dim=0)
+            if not bool(eq.any()):
+                continue
+            first_false = (~eq).nonzero(as_tuple=False)
+            matched = int(first_false[0].item()) if first_false.numel() else limit
+            if matched > best_len:
+                best, best_len = entry, matched
+        return best, best_len
+
+    def restore(self, entry: dict) -> KVCache:
+        return KVCache.from_snapshot(entry["snapshot"])
+
+    def __len__(self):
+        return len(self.entries)
+
 
 def chunked_mamba2_scan(
     xc: torch.Tensor,
@@ -1810,14 +1917,24 @@ class Mamba2Block(nn.Module):
         A = -torch.exp(self.A_log)
 
         if past is not None and "state" in past:
-            # 增量解码：从缓存 state 继续；单 token 直接一步递推，避免 list/stack 开销
+            # 增量解码：从缓存 state 继续；单 token 直接一步递推，避免 list/stack 开销。
+            # 多 token 续写（例如前缀缓存命中后的后缀 prefill）走分块并行 scan，
+            # 不再逐 token Python 循环；非有限时回退逐 token 参考实现兜底。
             if t == 1:
                 x1 = xc[:, 0]
                 d = dt[:, 0].unsqueeze(-1)
                 state = torch.exp(d * A.view(1, -1, 1)) * past["state"] + d * x1
                 y4 = (Cc[:, 0].unsqueeze(-1) * state + self.D.view(1, -1, 1) * x1).unsqueeze(1)
+            elif inference:
+                y4, state, finite = chunked_mamba2_scan(
+                    xc, dt, A, Cc, self.D, return_finite=True, state=past["state"]
+                )
+                if not finite:
+                    y4, state = self._scan_loop(xc, dt, A, Cc, past["state"])
             else:
-                y4, state = self._scan_loop(xc, dt, A, Cc, past["state"])
+                y4, state = chunked_mamba2_scan(
+                    xc, dt, A, Cc, self.D, state=past["state"]
+                )
             y = y4.reshape(b, t, self.d_inner)
             del y4
         else:
@@ -2750,8 +2867,28 @@ class FusionModel(nn.Module):
         return out
 
     @torch.no_grad()
+    def prefill_prefix(self, input_ids: torch.Tensor, thinking_level: Optional[str] = None,
+                       **kwargs) -> dict:
+        """预填充一段可复用的前缀，返回 PrefixKVCache.put() 可直接接收的条目。"""
+        level = normalize_thinking_level(
+            self.cfg.thinking_level if thinking_level is None else thinking_level
+        )
+        passes = self.cfg.loop_passes_for_thinking(level)
+        schedule = tuple(self.cfg.execution_schedule(loop_passes=passes))
+        kwargs.pop("use_cache", None)
+        out = self.forward(
+            input_ids=input_ids, use_cache=True, thinking_level=level, **kwargs
+        )
+        return {
+            "tokens": input_ids.detach().clone(),
+            "snapshot": out["past_key_values"].snapshot(),
+            "schedule": schedule,
+        }
+
+    @torch.no_grad()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 8, use_cache: bool = True,
-                 thinking_level: Optional[str] = None, thinking_budget_tokens: Optional[int] = None):
+                 thinking_level: Optional[str] = None, thinking_budget_tokens: Optional[int] = None,
+                 prefix_cache: Optional[PrefixKVCache] = None):
         """贪心生成；use_cache=True 走 KVCache 增量解码，False 每步全量重算（用于等价对照）。
 
         thinking_level 控制五档深度思考（低/中/高/极高/最高），会贯穿每一步增量解码。
@@ -2765,6 +2902,8 @@ class FusionModel(nn.Module):
             passes = self.cfg.loop_passes_for_thinking(level)
             schedule = self.cfg.execution_schedule(loop_passes=passes)
             cache = KVCache(len(schedule)) if use_cache else None
+            if max_new_tokens <= 0:
+                return input_ids
             if cache is None:
                 ids = input_ids
                 for _ in range(max_new_tokens):
@@ -2777,8 +2916,16 @@ class FusionModel(nn.Module):
                 return ids
             # 带 KV cache：只把新生成 token 追加进列表，结束一次性拼接，避免每步
             # torch.cat([ids, nxt]) 把整段 prompt（长上下文下可达百万 token）重复拷贝。
-            generated = []
+            # 命中前缀缓存时跳过已缓存前缀，只 prefill 后缀（至少保留 1 个 token 取 logits）。
             step_ids = input_ids
+            if prefix_cache is not None and input_ids.shape[1] > 1:
+                entry, hit = prefix_cache.match(
+                    input_ids, schedule=tuple(schedule), max_prefix=input_ids.shape[1] - 1
+                )
+                if hit > 0 and entry is not None:
+                    cache = prefix_cache.restore(entry)
+                    step_ids = input_ids[:, hit:]
+            generated = []
             for _ in range(max_new_tokens):
                 out = self.forward(
                     input_ids=step_ids, past_key_values=cache, use_cache=True,
@@ -2787,8 +2934,6 @@ class FusionModel(nn.Module):
                 nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
                 generated.append(nxt)
                 step_ids = nxt
-            if not generated:
-                return input_ids
             return torch.cat([input_ids, *generated], dim=1)
         finally:
             self.train(was_training)

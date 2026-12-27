@@ -18,6 +18,8 @@ from modeling_fusion import (
     DSIndexer,
     FusionConfig,
     FusionModel,
+    KVCache,
+    PrefixKVCache,
     normalize_thinking_level,
     thinking_level_spec,
     audit_embedding_rows,
@@ -825,6 +827,83 @@ class TestOptimizationR18(unittest.TestCase):
         with torch.no_grad():
             got = gs.read(streams.clone(), 0)
         self.assertEqual(float((ref.detach() - got).abs().max()), 0.0)
+
+
+class TestPrefixCacheR19(unittest.TestCase):
+    def test_kvcache_snapshot_restore_and_prefix_match(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 17))
+        schedule = tuple(cfg.execution_schedule(loop_passes=cfg.loop_passes_for_thinking("中")))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            entry = model.prefill_prefix(ids[:, :12])
+            pc = PrefixKVCache(max_entries=2)
+            pc.put({"tokens": ids[:, :5], "snapshot": model.prefill_prefix(ids[:, :5])["snapshot"], "schedule": schedule})
+            pc.put(entry)
+            hit_entry, hit = pc.match(ids, schedule=schedule, max_prefix=16)
+            self.assertEqual(hit, 12)
+            self.assertIsNotNone(hit_entry)
+            # 不匹配的位置截断；不同 schedule 不复用
+            other = ids.clone(); other[0, 3] = (other[0, 3] + 1) % cfg.vocab_size
+            _, miss = pc.match(other, schedule=schedule, max_prefix=16)
+            self.assertEqual(miss, 3)
+            _, wrong_sched = pc.match(ids, schedule=(999,), max_prefix=16)
+            self.assertEqual(wrong_sched, 0)
+            cache = pc.restore(hit_entry)
+            out = model(input_ids=ids[:, 12:], past_key_values=cache, use_cache=True)["logits"]
+            self.assertTrue(torch.allclose(out, full[:, 12:], atol=1e-4, rtol=1e-4))
+            # 同一快照恢复两次并走不同后缀，互不污染
+            c1 = pc.restore(hit_entry)
+            c2 = pc.restore(hit_entry)
+            s1 = torch.randint(0, cfg.vocab_size, (1, 4))
+            s2 = torch.randint(0, cfg.vocab_size, (1, 4))
+            o1 = model(input_ids=s1, past_key_values=c1, use_cache=True)["logits"]
+            o2 = model(input_ids=s2, past_key_values=c2, use_cache=True)["logits"]
+            f1 = model(input_ids=torch.cat([ids[:, :12], s1], dim=1))["logits"][:, 12:]
+            f2 = model(input_ids=torch.cat([ids[:, :12], s2], dim=1))["logits"][:, 12:]
+            self.assertTrue(torch.allclose(o1, f1, atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(o2, f2, atol=1e-4, rtol=1e-4))
+
+    def test_generate_prefix_cache_skips_prefix_prefill(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 15))
+        pc = PrefixKVCache()
+        pc.put(model.prefill_prefix(ids[:, :9]))
+        seen_lens = []
+        orig = model.forward
+
+        def wrapped(*args, **kwargs):
+            inp = kwargs.get("input_ids", args[0] if args else None)
+            seen_lens.append(inp.shape[1])
+            return orig(*args, **kwargs)
+
+        model.forward = wrapped
+        with torch.no_grad():
+            ref = model.generate(ids, max_new_tokens=4, use_cache=True)
+            seen_lens.clear()
+            got = model.generate(ids, max_new_tokens=4, use_cache=True, prefix_cache=pc)
+        self.assertTrue(torch.equal(ref, got))
+        self.assertEqual(seen_lens[0], 15 - 9)
+        self.assertTrue(all(n == 1 for n in seen_lens[1:]))
+
+    def test_mamba2_cached_multitoken_uses_chunked_scan(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        model = FusionModel(cfg).eval()
+        mamba = [lay for lay in model.layers if lay.attn_type == "mamba"][0].attn
+        ids = torch.randint(0, cfg.vocab_size, (1, 12))
+        with torch.no_grad():
+            full = model(input_ids=ids)["logits"]
+            entry = model.prefill_prefix(ids[:, :6])
+            cache = KVCache.from_snapshot(entry["snapshot"])
+
+            def _boom(*args, **kwargs):
+                raise AssertionError("cached multi-token Mamba-2 suffix should use chunked scan")
+
+            mamba._scan_loop = _boom
+            out = model(input_ids=ids[:, 6:], past_key_values=cache, use_cache=True)["logits"]
+        self.assertTrue(torch.allclose(out, full[:, 6:], atol=1e-4, rtol=1e-4))
 
 
 if __name__ == "__main__":

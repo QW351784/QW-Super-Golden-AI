@@ -78,6 +78,18 @@
 | 消费级 4bit | Qwen4-35B-A3B 约 22GB 权重放 RTX 5090，带 MTP 约 217 tok/s（第三方实测） |
 | Qwen4-35B-A3B 单 H100 | 270 tok/s 单请求；41 Wh / 百万输出 token；$0.31–0.47 / 百万输出 token |
 
+## 4. 2026-12-27 R19 能力与降本：前缀 KV 缓存复用 + Mamba-2 缓存续写分块 scan
+
+> 本轮把“服务层前缀缓存/上下文缓存”从清单中的未实现项落成模型层参考实现，并把缓存命中后的 Mamba-2 多 token 后缀 prefill 从逐 token 循环改为分块并行 scan；不改变锁定配置、参数量、KV cache 完整历史语义与默认输出。
+
+| 编号 | 优化/能力点 | 实现 | 收益 |
+|---|---|---|---|
+| R19-1 | **前缀 KV 缓存（Prefix Cache）能力** | `KVCache.snapshot()` 只复制有效键（k/v/idx_k/state/conv_tail/last_ids），跳过 `_k_buf/_v_buf/_idx_k_buf/_k_aug/_v_aug` 解码缓冲；`KVCache.from_snapshot()` 恢复独立可写缓存；新增 `PrefixKVCache(max_entries=8)`：`put(entry)`、`match(tokens, schedule, max_prefix)` 按所有 batch 行一致的最长公共前缀匹配、`restore(entry)`；新增 `FusionModel.prefill_prefix(input_ids, thinking_level=...)` 与 `generate(..., prefix_cache=PrefixKVCache)`（`use_cache=True` 时命中前缀只 prefill 后缀，至少保留 1 个 token 取 logits）；按 `execution_schedule()` 隔离不同五档思考/循环调度，避免错误复用 | 重复长系统提示词/共享上下文只需 prefill 一次；例如 10K token 共同前缀 + 1K 新后缀，命中后只 prefill 1K 后缀，省去共同前缀的投影/注意力/专家计算（KV 复制量仍为 O(前缀) 且完整历史形状不变）；与全量前缀+后缀前向输出 `allclose(atol=1e-4)`（实测约 7.6e-6），`generate` 命中/未命中输出逐 token 一致；默认 `prefix_cache=None` 行为不变 |
+| R19-2 | **Mamba-2 缓存续写分块并行 scan** | `Mamba2Block.forward` 已有 `past["state"]` 且 `t>1` 时不再调用逐 token 的 `_scan_loop`：推理走 `chunked_mamba2_scan(..., state=past["state"], return_finite=True)`，非有限回退 `_scan_loop`；训练/求梯度也使用带初始 state 的分块 scan（数学等价） | 缓存命中后的后缀 prefill / 多 token 续写不再逐 token Python 循环；合成对照（hidden=256、T=512 后缀、Mamba 单块）耗时 **16.9 → 10.5 ms（约 1.61×）**；与整段前向输出误差 <1e-4；单 token 解码仍走一步递推快路径 |
+| R19-3 | **验证覆盖** | `ported/tests/test_ported.py` 新增 `TestPrefixCacheR19` 三项：快照恢复/最长前缀匹配/不同调度隔离/多后缀互不污染；`generate(prefix_cache)` 跳过前缀且首步只送后缀；Mamba-2 缓存多 token 必须走分块 scan 且结果与整段一致 | 单测总数 85 → **88**，全部通过；锁定 `config.json` 默认 tiny logits 与 R18 对照误差 **0.0**，state_dict 键集合一致；`test_forward.py`、`bench_fast_paths.py` 正常；锁定参数统计仍为 **10028.63B / 877.99B / 880.27B**，能力配置 **10028.65B / 878.01B / 880.29B** |
+
+**R19 验证**：88 项单测全部通过；`python3 test_forward.py` 通过（tiny 0.37M、145 个梯度张量、30 步 loss 31.709→0.000、多模态前向 OK）；`python3 ported/bench_fast_paths.py` 10 组基准正常；`count_params.py` 输出与 R18 一致；未修改 `config.json`、`config_ollama_4060.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`，KV cache 仍保留完整历史形状与语义。
+
 ## 4. 2026-12-27 R18 同能力纯代码优化（降本增效；零接口/零配置/零参数量变化）
 
 > 目标：不改变模型结构、锁定配置、KV cache 语义与数值结果，只减少长 prefill / 增量生成 / mHC 推理中的冗余拷贝和临时分配。
