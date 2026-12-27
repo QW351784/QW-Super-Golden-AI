@@ -12,6 +12,8 @@
 | Block Attention Residuals（深度维 pseudo-query + RMSNorm softmax，块摘要 O(Nd)） | Kimi K3（MoonshotAI） | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::BlockAttnRes`、`FusionConfig.attn_res_block_size` |
 | SiTU-GLU 平滑有界门控激活（β1 tanh(g/β1)σ(g) ⊙ β2 tanh(u/β2)） | Kimi K3 Stable LatentMoE | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::situ_glu_activation`、`Expert(situ_glu=...)` |
 | Quantile Balancing（余量 (1-k/n) 分位点直接更新路由 bias） | Kimi K3 Stable LatentMoE | Kimi K3 License（自定义，机制参考） | `ported/adapters/losses.py::quantile_balance_bias_update`、`MoE.apply_quantile_balance`、`Trainer.train_step` |
+| Normalized LatentMoE（聚合 routed latent 后、up 投影前 RMSNorm） | Kimi K3 Normalized LatentMoE | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::MoE.latent_norm`、`FusionConfig.moe_latent_norm` |
+| KDA 通道级遗忘门（`-5·sigmoid(exp(A_log)·z+bias)` + 分块 delta rule） | Kimi K3 KDA（Kimi Delta Attention） | Kimi K3 License（自定义，机制参考） | `modeling_fusion.py::chunked_kda_rule`、`KimiDeltaAttention`、`attn_types="kda"` |
 | Latent MoE / KDA 门控 + 仓库级代码编辑/PR 质量 | Kimi-K3 / Kimi-K3.1 Pro | Kimi K3 License（自定义） | `modeling_fusion.py`、`ported/recipes/`、`ported/vendor/Kimi-K3` |
 | 跨层共享索引器 | GLM-5.3 | GLM-5.3 License（自定义） | `modeling_fusion.py`、`ported/recipes/data_mix.json` |
 | Loop Transformer（中段 28 层执行两遍，存储层数不变）+ 每 4 层共享 DSA top-k + DFlash2/MTP | GLM-5.4 | GLM-5.4 License（自定义） | `modeling_fusion.py`（`loop_start_layer/loop_passes`、`index_reuse_enabled`）、`ported/adapters/speculative.py` |

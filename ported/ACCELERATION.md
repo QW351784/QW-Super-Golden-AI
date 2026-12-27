@@ -3,6 +3,18 @@
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
 
+## 6. 2026-12-27 R26 已落地：Kimi K3 Normalized LatentMoE + KDA 通道级遗忘门
+
+继续把 Kimi K3 的公开机制接成显式可选开关/注意力类型；**默认配置、锁定 10T / 4060 参数与预算文件不变**。
+
+| # | 机制 | 落点 | 实现与结果 |
+|---|---|---|---|
+| R26-1 | **Kimi K3 Normalized LatentMoE** | `FusionConfig.moe_latent_norm=False`；`MoE.latent_norm = RMSNorm(moe_latent_size)`；`MoE.forward` 与推理专用 `MoE.add_into_residual` 在路由专家聚合为 `routed` 后、`up` 投影前应用 RMSNorm | 对应 `y = shared(x) + W_up(RMSNorm(sum_i p_i E_i(W_down x)))`；启用为每个 MoE 层新增 `moe_latent_size` 个 RMSNorm 权重（能力配置 +94×4096=385,024 参数），默认关闭不增参数且逐位保持；`count_params.py` 支持口径 |
+| R26-2 | **Kimi K3 KDA 通道级遗忘门** | `chunked_kda_rule()` 分块参考实现（通道级累计 log 衰减 `G∈[B,H,T,Dk]`，块内 U/输出小循环展开避免 5D 衰减张量）；`KimiDeltaAttention` 新注意力类型，`attn_types` 中写 `"kda"` 启用；`FusionBlock` 分支接入 | 递推 `S_t = Diag(α_t)S_{t-1} + β_t k_t(v_t - (k_t⊙α_t)^T S_{t-1})^T, o_t=q_t^T S_t`；`α=-5·sigmoid(exp(A_log)·z+bias) ∈ (e^-5,1)`；保留 q/k/v 短卷积+Swish/L2Norm、输出 head RMSNorm+sigmoid gate；状态 `[B,H,Dk,Dv]`+conv 尾窗进 `KVCache`，无 O(T) KV 增量；单 token 走一步外积，多 token 走 chunked；默认 `attn_types` 不启用 KDA，锁定参数不变 |
+| R26-3 | **配置与测试** | `config_capability.json` 追加 `moe_latent_norm=true`；`ported/recipes/r15_capability_switches.json` 更新至 R15–R26；`count_params.py` 支持 kda 层与 latent_norm 参数；`ported/tests/test_ported.py` 新增 `TestR26NormalizedLatentMoeAndKDA` | 3 项测试：Normalized LatentMoE 公式/forward-add_into_residual 等价/生成一致/反传、KDA chunk vs 逐 token 递推数值一致/通道 decay 非标量对照/单层缓存增量一致与反传、默认 GatedDeltaNet 不受影响 |
+
+**R26 验证**：`python3 -m unittest discover -s ported/tests -q` **104 项全部通过**；`python3 test_forward.py` 通过；`python3 ported/bench_fast_paths.py` 正常；`count_params.py config.json` → **10028.63B / 877.99B / 880.27B**，`config_capability.json` → **10028.65B / 878.01B / 880.29B**（新增 385,024 参数投影后显示口径不变）；未修改 `config.json`、`config_ollama_4060.json`、`config_4060_8g.json`、`config_hybrid_4060_16g.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。
+
 ## 5. 2026-12-27 R25 已落地：Single-Pass mHC + Block AttnRes + SiTU-GLU + Quantile Balancing
 
 按“学习他们接上 AI 的代码”继续接入 DeepSeek-V4.1-Flash 与 Kimi K3 的下一批机制；**默认配置、锁定 10T / 4060 参数与预算文件不变**，全部为显式可选开关。

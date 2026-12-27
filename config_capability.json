@@ -86,5 +86,6 @@
   "situ_glu": true,
   "situ_beta_gate": 4.0,
   "situ_beta_up": 25.0,
-  "moe_quantile_balancing": true
+  "moe_quantile_balancing": true,
+  "moe_latent_norm": true
 }

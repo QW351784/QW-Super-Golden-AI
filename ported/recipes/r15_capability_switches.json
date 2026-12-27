@@ -1,5 +1,5 @@
 {
-  "title": "R15–R25 能力开关：mHC 单趟 + AttnRes + SiTU-GLU + Quantile Balancing + 音频 patch + CSA2 + 五档思考 + 跨层 KV + FP4 KV + ZAYA 自投机",
+  "title": "R15–R26 能力开关：mHC 单趟 + Normalized LatentMoE + KDA + AttnRes + SiTU-GLU + Quantile Balancing + 音频 patch + CSA2 + 五档思考 + 跨层 KV + FP4 KV + ZAYA 自投机",
   "applies_to": "FusionConfig / AudioConfig 实验配置覆盖；默认值保持关闭，不改 config.json 锁定配置",
   "options": {
     "mhc_manifold_residual_streams": {
@@ -122,7 +122,25 @@
       "status": "implemented_optional_r25",
       "source": "Kimi K3 Quantile Balancing",
       "note": "bias 只参与 top-k 选择，专家权重用原始 sigmoid 分数；训练后 Trainer 调用 MoE.apply_quantile_balance() 用余量 (1-k/n) 分位点直接刷新 router_bias 并去均值；推理冻结 bias；不增参数"
+    },
+    "moe_latent_norm_r26": {
+      "config": {
+        "moe_latent_norm": true
+      },
+      "status": "implemented_optional_r26",
+      "source": "Kimi K3 Normalized LatentMoE (RMSNorm on aggregated routed latent before up projection)",
+      "note": "路由专家输出加权聚合后先做 RMSNorm 再经 up 投影回 hidden；启用才新增每个 MoE 层 moe_latent_size 个 RMSNorm 权重；默认 false 保持锁定参数不变；能力配置已启用"
+    },
+    "kda_channel_decay_r26": {
+      "config": {
+        "attn_types": [
+          "kda"
+        ]
+      },
+      "status": "implemented_optional_r26",
+      "source": "Kimi K3 KDA (Kimi Delta Attention, channel-wise forget gate)",
+      "note": "把 attn_types 中选定 delta 层改为 \"kda\" 即启用 KimiDeltaAttention：alpha 为 [B,H,T,Dk] 通道级遗忘门，-5·sigmoid(exp(A_log)·z+bias) 参数化，常数状态 [B,H,Dk,Dv] 与 conv 尾窗进 KV cache；新增该层的 q/k/v/beta/alpha/gate/o_norm/o_proj/conv 参数；默认 attn_types 不使用 kda，锁定配置不变"
     }
   },
-  "ready_config": "config_capability.json（启用 mHC Single-Pass/音频 patch/候选块/五档思考 Loop/跨层 KV 复用/FP4 KV/SiTU-GLU/Quantile Balancing；AttnRes 与自投机默认关闭；锁定 config.json 不变）"
+  "ready_config": "config_capability.json（启用 mHC Single-Pass/音频 patch/候选块/五档思考 Loop/跨层 KV 复用/FP4 KV/SiTU-GLU/Quantile Balancing/Normalized LatentMoE；AttnRes、KDA 通道级遗忘门与自投机默认关闭；锁定 config.json 不变）"
 }

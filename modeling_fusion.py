@@ -242,6 +242,8 @@ class FusionConfig:
     situ_glu: bool = False
     situ_beta_gate: float = 4.0
     situ_beta_up: float = 25.0
+    # Kimi K3 Normalized LatentMoE：路由专家聚合后的 latent 先 RMSNorm 再上投影
+    moe_latent_norm: bool = False
     # Kimi K3 Quantile Balancing：用余量分位数直接解出下一轮路由 bias（bias 只影响 top-k 选择）
     moe_quantile_balancing: bool = False
     # Qwen4-35B-A3B：PLE 每层 n-gram 嵌入（0 关闭；ple_layers 指定层号）
@@ -1618,6 +1620,93 @@ def chunked_gated_delta_rule(
     return out_all, state
 
 
+def chunked_kda_rule(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    alpha: torch.Tensor,
+    state: Optional[torch.Tensor] = None,
+    chunk_size: int = 32,
+    out_layout: str = "bhtd",
+):
+    """Kimi K3 KDA（Kimi Delta Attention）通道级遗忘门分块参考实现。
+
+    q/k: [B,H,T,Dk]；v: [B,H,T,Dv]；beta: [B,H,T]；alpha: [B,H,T,Dk] ∈ (0,1)；
+    state: [B,H,Dk,Dv]。递推：
+      S_t = Diag(alpha_t) S_{t-1} + beta_t k_t (v_t - (k_t ⊙ alpha_t)^T S_{t-1})^T
+      o_t = q_t^T S_t
+    分块内用通道级累计 log 衰减 G 计算 U/输出/块末状态；参考实现按 chunk 内小循环
+    展开 U 与输出，避免构造 [B,H,L,L,Dk] 的 5D 衰减张量。
+    """
+    b, h, t, dk = q.shape
+    dv = v.shape[-1]
+    if alpha.shape[-1] != dk:
+        raise ValueError("KDA alpha must have shape [B,H,T,Dk]")
+    if state is None:
+        state = q.new_zeros(b, h, dk, dv)
+    use_bt = out_layout == "bthd"
+    if t == 0:
+        empty = q.new_zeros((b, 0, h, dv) if use_bt else (b, h, 0, dv))
+        return empty, state
+    csize = max(1, int(chunk_size))
+    chunk_outs = []
+    for start in range(0, t, csize):
+        end = min(start + csize, t)
+        length = end - start
+        qc = q[:, :, start:end]
+        kc = k[:, :, start:end]
+        vc = v[:, :, start:end]
+        bc = beta[:, :, start:end]
+        ac = alpha[:, :, start:end]
+        # 通道级累计 log 衰减 G_i = sum_{r<=i} log alpha_r（fp32 计算稳定）
+        G = torch.cumsum(ac.float().clamp_min(1e-6).log(), dim=2)
+        gdt = q.dtype
+        # 先解块内有效更新 U_i = beta_i * (v_i - k_i^T S~_i)
+        # 用 list + stack 避免对 U 原地写入破坏 autograd 版本计数。
+        U_list = []
+        for i in range(length):
+            g_i = G[:, :, i]                                  # [B,H,Dk]
+            k_i = kc[:, :, i]
+            decay_i = g_i.exp().to(dtype=gdt)
+            pred = torch.einsum("bhc,bhcd->bhd", k_i * decay_i, state)
+            if i > 0:
+                diff = (g_i.unsqueeze(2) - G[:, :, :i]).clamp_max(0)
+                coef = torch.einsum(
+                    "bhc,bhic->bhi", k_i,
+                    kc[:, :, :i] * diff.exp().to(dtype=gdt),
+                )
+                U_prev = torch.stack(U_list, dim=2)          # [B,H,i,Dv]
+                pred = pred + torch.einsum("bhi,bhid->bhd", coef, U_prev)
+            U_list.append(bc[:, :, i].unsqueeze(-1) * (vc[:, :, i] - pred))
+        U = torch.stack(U_list, dim=2)                        # [B,H,L,Dv]
+        # 输出 o_i = q_i^T S_i
+        out_list = []
+        for i in range(length):
+            g_i = G[:, :, i]
+            q_i = qc[:, :, i]
+            decay_i = g_i.exp().to(dtype=gdt)
+            out_i = torch.einsum("bhc,bhcd->bhd", q_i * decay_i, state)
+            diff = (g_i.unsqueeze(2) - G[:, :, : i + 1]).clamp_max(0)
+            coef = torch.einsum(
+                "bhc,bhic->bhi", q_i,
+                kc[:, :, : i + 1] * diff.exp().to(dtype=gdt),
+            )
+            out_i = out_i + torch.einsum("bhi,bhid->bhd", coef, U[:, :, : i + 1])
+            out_list.append(out_i)
+        chunk_outs.append(torch.stack(out_list, dim=2))       # [B,H,L,Dv]
+        # 块末状态：S_end = exp(G_last) * S_0 + sum_j exp(G_last-G_j) ⊙ k_j U_j^T
+        last_g = G[:, :, -1]
+        diff = (last_g.unsqueeze(2) - G).clamp_max(0)
+        kw = kc * diff.exp().to(dtype=gdt)
+        last_decay = last_g.exp().to(dtype=gdt).unsqueeze(-1)
+        state = state * last_decay + torch.einsum("bhlc,bhld->bhcd", kw, U)
+    out = torch.cat(chunk_outs, dim=2)                        # [B,H,T,Dv]
+    if use_bt:
+        out = out.transpose(1, 2)
+    return out, state
+
+
 # ---------------------------------------------------------------------------
 # DeepSeek-V4.1 风格 FP4 主 KV cache（E2M1 4bit 打包 + 每 group_size 通道 FP16 scale）
 # ---------------------------------------------------------------------------
@@ -1968,6 +2057,94 @@ class GatedDeltaNet(nn.Module):
         else:
             out = out.transpose(1, 2).reshape(b, t, self.h * self.dv)
         return self.o_proj(out)
+
+
+class KimiDeltaAttention(nn.Module):
+    """Kimi K3 KDA（Kimi Delta Attention）参考实现：通道级遗忘门 + delta rule。
+
+    与 GatedDeltaNet 的区别：alpha 从每头标量变为每 key 通道 [H, Dk]，
+    按论文的 -5·sigmoid(exp(A_log)·z + bias) 参数化到 (e^-5, 1)，其余保持
+    q/k 短卷积 + Swish + L2Norm、v 短卷积 + Swish、输出 head RMSNorm + sigmoid gate。
+    不新增 KV cache：仍只维护 [B,H,Dk,Dv] 常数状态 + conv 尾窗。
+    """
+
+    def __init__(self, cfg: FusionConfig):
+        super().__init__()
+        self.h = int(cfg.delta_heads)
+        self.dk = int(cfg.delta_head_dim)
+        self.dv = int(cfg.delta_head_dim)
+        d = cfg.hidden_size
+        self.q_proj = nn.Linear(d, self.h * self.dk, bias=False)
+        self.k_proj = nn.Linear(d, self.h * self.dk, bias=False)
+        self.v_proj = nn.Linear(d, self.h * self.dv, bias=False)
+        self.beta_proj = nn.Linear(d, self.h, bias=False)
+        self.alpha_proj = nn.Linear(d, self.h * self.dk, bias=False)
+        self.alpha_bias = nn.Parameter(torch.zeros(self.h, self.dk))
+        self.A_log = nn.Parameter(torch.zeros(self.h))
+        self.conv = nn.Conv1d(
+            d, d, cfg.conv_kernel, groups=d, padding=cfg.conv_kernel - 1
+        )
+        self.gate = nn.Linear(d, self.h * self.dv, bias=False)
+        self.o_norm = RMSNorm(self.dv, cfg.norm_eps)
+        self.o_proj = nn.Linear(self.h * self.dv, d, bias=False)
+        self._INFER_CHUNK_TOKENS = 4096
+
+    def forward(self, x, past=None, input_norm=None, **kwargs):
+        b, t, _ = x.shape
+        inference = not torch.is_grad_enabled()
+        if input_norm is not None:
+            x = input_norm(x)
+        xc = _depthwise_causal_conv(self.conv, x, past)
+        del x
+        q = self.q_proj(xc).view(b, t, self.h, self.dk)
+        k = self.k_proj(xc).view(b, t, self.h, self.dk)
+        v = self.v_proj(xc).view(b, t, self.h, self.dv)
+        if inference:
+            F.silu(q, inplace=True)
+            F.silu(k, inplace=True)
+            F.silu(v, inplace=True)
+            F.normalize(q, dim=-1, out=q)
+            F.normalize(k, dim=-1, out=k)
+        else:
+            q = F.normalize(F.silu(q), dim=-1)
+            k = F.normalize(F.silu(k), dim=-1)
+            v = F.silu(v)
+        q = q.transpose(1, 2)                              # [B,H,T,Dk]
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)                              # [B,H,T,Dv]
+        beta = torch.sigmoid(self.beta_proj(xc)).transpose(1, 2)   # [B,H,T]
+        z = self.alpha_proj(xc).view(b, t, self.h, self.dk).transpose(1, 2)
+        scale = torch.exp(self.A_log).view(1, self.h, 1, 1)
+        g = -5.0 * torch.sigmoid(scale * z + self.alpha_bias.view(1, self.h, 1, self.dk))
+        alpha = g.exp()                                    # [B,H,T,Dk] in (e^-5, 1)
+        gate = torch.sigmoid(self.gate(xc)).view(b, t, self.h, self.dv)
+        del xc
+        state = past["state"] if (past is not None and "state" in past) else q.new_zeros(
+            b, self.h, self.dk, self.dv
+        )
+        if t == 1:
+            kt, vt, qt, at, bt = k[:, :, 0], v[:, :, 0], q[:, :, 0], alpha[:, :, 0], beta[:, :, 0]
+            pred = torch.einsum("bhc,bhcd->bhd", kt * at, state)
+            resid = vt - pred
+            state = state * at.unsqueeze(-1) + (
+                bt.unsqueeze(-1).unsqueeze(-1) * kt.unsqueeze(-1) * resid.unsqueeze(-2)
+            )
+            out = torch.einsum("bhc,bhcd->bhd", qt, state).unsqueeze(2)   # [B,H,1,Dv]
+        else:
+            out, state = chunked_kda_rule(
+                q, k, v, beta, alpha, state=state, chunk_size=32, out_layout="bhtd"
+            )
+        del q, k, v, beta, alpha
+        if past is not None:
+            past["state"] = state
+        out = out.transpose(1, 2)                          # [B,T,H,Dv]
+        out = self.o_norm(out)
+        if inference:
+            y = out.mul_(gate)
+        else:
+            y = out * gate
+        del gate
+        return self.o_proj(y.reshape(b, t, self.h * self.dv))
 
 
 class GatedDeltaProduct(nn.Module):
@@ -2379,6 +2556,10 @@ class MoE(nn.Module):
         self.down = nn.Linear(cfg.hidden_size, cfg.moe_latent_size, bias=False)
         self.expert_norm = bool(cfg.moe_expert_norm)
         self.quantile_balancing = bool(cfg.moe_quantile_balancing)
+        # Kimi K3 Normalized LatentMoE：聚合 routed latent 后、up 投影前的 RMSNorm
+        self.latent_norm = (
+            RMSNorm(cfg.moe_latent_size, cfg.norm_eps) if cfg.moe_latent_norm else None
+        )
         self._qb_scores = None
         self._qb_cutoff = None
         if self.expert_norm:
@@ -2441,6 +2622,8 @@ class MoE(nn.Module):
                 z_c, idx_c.reshape(-1), w_c.reshape(-1), length
             )
             del z_c, idx_c, w_c
+            if self.latent_norm is not None:
+                routed_c = self.latent_norm(routed_c)
             # 先算共享专家并释放归一化块，再算 up，避免三份 [L,hidden] 同时驻留。
             shared = self.shared._forward_inference(n_c)
             del n_c
@@ -2523,6 +2706,8 @@ class MoE(nn.Module):
         z = self.down(x).reshape(n_tok, self.down.out_features)
         routed = self._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), n_tok)
         del z, idx, w
+        if self.latent_norm is not None:
+            routed = self.latent_norm(routed)
         if not torch.is_grad_enabled():
             # 推理：先算 shared expert（此时 routed 仍是较小的 latent [B,T,latent]，
             # 而不是已 up 到 hidden 的结果），随后释放 x 和 routed 再做 up，显著降低
@@ -2700,6 +2885,8 @@ class FusionBlock(nn.Module):
                                     use_rope=cfg.rope_for_layer(layer_idx))
         elif self.attn_type == "delta":
             self.attn = GatedDeltaNet(cfg)
+        elif self.attn_type == "kda":
+            self.attn = KimiDeltaAttention(cfg)
         elif self.attn_type == "gdp":
             self.attn = GatedDeltaProduct(cfg)
         elif self.attn_type == "mamba":

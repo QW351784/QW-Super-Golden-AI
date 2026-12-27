@@ -22,9 +22,11 @@ from modeling_fusion import (
     FusionModel,
     GatedResidualStreams,
     KVCache,
+    KimiDeltaAttention,
     MoE,
     PrefixKVCache,
     _cache_append,
+    chunked_kda_rule,
     fp4_quantize,
     fp4_dequantize,
     situ_glu_activation,
@@ -740,7 +742,7 @@ class TestCapabilityR16(unittest.TestCase):
         self.assertGreater(t1, t0)
         self.assertGreater(a1, a0)
         self.assertGreater(aa1, aa0)
-        self.assertEqual(t1 - t0, 19924480)
+        self.assertEqual(t1 - t0, 20309504)  # R25 19,924,480 + R26 Normalized LatentMoE 94×4096
 
 
 class TestThinkingLevelR17(unittest.TestCase):
@@ -1418,6 +1420,133 @@ class TestR25SinglePassAttnResKimi(unittest.TestCase):
         base = FusionModel(FusionConfig.from_json(str(ROOT / "config_tiny.json")))
         self.assertIsNone(base.attn_res)
         self.assertFalse(any(k.startswith("attn_res.") for k in base.state_dict()))
+
+
+class TestR26NormalizedLatentMoeAndKDA(unittest.TestCase):
+    def _tiny_cfg(self, **overrides):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_normalized_latent_moe_rmsnorm_before_up(self):
+        cfg = self._tiny_cfg(moe_latent_norm=True)
+        torch.manual_seed(10)
+        moe = MoE(cfg).eval()
+        self.assertIsNotNone(moe.latent_norm)
+        self.assertIn("latent_norm.weight", moe.state_dict())
+        self.assertEqual(tuple(moe.latent_norm.weight.shape), (cfg.moe_latent_size,))
+        x = torch.randn(2, 5, cfg.hidden_size)
+        # 输出有限且与关闭时不同（RMSNorm 实际参与了 routed latent -> up）
+        y_norm = moe(x)
+        plain = MoE(self._tiny_cfg(moe_latent_norm=False)).eval()
+        plain.load_state_dict({k: v for k, v in moe.state_dict().items()
+                               if not k.startswith("latent_norm.")})
+        y_plain = plain(x)
+        self.assertEqual(tuple(y_norm.shape), (2, 5, cfg.hidden_size))
+        self.assertTrue(torch.isfinite(y_norm).all())
+        self.assertGreater(float((y_norm.detach() - y_plain.detach()).abs().max()), 1e-4)
+        # add_into_residual 推理分块路径与 forward 等价（residual=输入，norm=恒等）
+        with torch.no_grad():
+            res = x.clone()
+            added = moe.add_into_residual(res, lambda z: z)
+        self.assertTrue(torch.allclose(added, x + y_norm, atol=1e-5))
+        # 模型级 cache/no-cache 一致 + 训练反传能到 latent_norm
+        cfg2 = self._tiny_cfg(moe_latent_norm=True)
+        torch.manual_seed(11)
+        model = FusionModel(cfg2).eval()
+        ids = torch.randint(0, cfg2.vocab_size, (1, 8))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=2, use_cache=True)
+            no_cache = model.generate(ids, max_new_tokens=2, use_cache=False)
+        self.assertTrue(torch.equal(cached, no_cache))
+        model.train()
+        out = model(input_ids=ids, labels=ids)
+        out["loss"].backward()
+        norms = [p for n, p in model.named_parameters() if "latent_norm.weight" in n]
+        self.assertTrue(norms)
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in norms))
+        # 能力配置开启，锁定配置仍关闭
+        self.assertTrue(FusionConfig.from_json(str(ROOT / "config_capability.json")).moe_latent_norm)
+        self.assertFalse(FusionConfig.from_json(str(ROOT / "config.json")).moe_latent_norm)
+
+    def test_kda_channel_decay_chunk_vs_sequential(self):
+        torch.manual_seed(12)
+        b, h, t, dk, dv = 1, 2, 7, 5, 4
+        q = torch.nn.functional.normalize(torch.randn(b, h, t, dk), dim=-1)
+        k = torch.nn.functional.normalize(torch.randn(b, h, t, dk), dim=-1)
+        v = torch.randn(b, h, t, dv)
+        beta = torch.rand(b, h, t)
+        alpha = torch.sigmoid(torch.randn(b, h, t, dk))
+        state0 = torch.randn(b, h, dk, dv)
+        out, st = chunked_kda_rule(q, k, v, beta, alpha, state=state0.clone(),
+                                   chunk_size=3, out_layout="bhtd")
+        ref_state = state0.clone()
+        refs = []
+        for i in range(t):
+            kt, vt, qt = k[:, :, i], v[:, :, i], q[:, :, i]
+            at, bt = alpha[:, :, i], beta[:, :, i]
+            # KDA: S_t = Diag(alpha) S + beta*k*(v - (k⊙alpha)^T S)^T
+            pred = torch.einsum("bhc,bhcd->bhd", kt * at, ref_state)
+            ref_state = ref_state * at.unsqueeze(-1) + (
+                bt[:, :, None, None] * kt.unsqueeze(-1) * (vt - pred).unsqueeze(-2)
+            )
+            refs.append(torch.einsum("bhc,bhcd->bhd", qt, ref_state))
+        ref_out = torch.stack(refs, dim=2)
+        self.assertTrue(torch.allclose(out, ref_out, atol=1e-5))
+        self.assertTrue(torch.allclose(st, ref_state, atol=1e-5))
+        out_bt, st2 = chunked_kda_rule(q, k, v, beta, alpha, state=state0.clone(),
+                                       chunk_size=4, out_layout="bthd")
+        self.assertTrue(torch.allclose(out_bt, out.transpose(1, 2), atol=1e-6))
+        self.assertTrue(torch.allclose(st2, st, atol=1e-5))
+        # 通道级 alpha 确实不同于把 alpha 压成标量广播的结果
+        scalar = alpha.mean(dim=-1, keepdim=True).expand_as(alpha)
+        out_scalar, _ = chunked_kda_rule(q, k, v, beta, scalar, state=state0.clone(),
+                                         chunk_size=3, out_layout="bhtd")
+        self.assertGreater(float((out - out_scalar).abs().max()), 1e-4)
+
+    def test_kda_module_cache_equivalence_and_grad(self):
+        cfg = self._tiny_cfg()
+        cfg.attn_types = ["kda", "kda", "kda", "kda"]
+        torch.manual_seed(13)
+        model = FusionModel(cfg).eval()
+        self.assertIsInstance(model.layers[0].attn, KimiDeltaAttention)
+        self.assertIn("layers.0.attn.alpha_proj.weight", model.state_dict())
+        self.assertEqual(tuple(model.layers[0].attn.alpha_proj.weight.shape),
+                         (cfg.delta_heads * cfg.delta_head_dim, cfg.hidden_size))
+        ids = torch.randint(0, cfg.vocab_size, (1, 9))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=3, use_cache=True)
+            plain = model.generate(ids, max_new_tokens=3, use_cache=False)
+            out = model(input_ids=ids, use_cache=True)
+        self.assertTrue(torch.equal(cached, plain))
+        self.assertTrue(torch.isfinite(out["logits"]).all())
+        # 单层直接对比 t=1 增量递推与整段 chunked 输出
+        attn = model.layers[0].attn
+        x = torch.randn(1, 6, cfg.hidden_size)
+        with torch.no_grad():
+            full = attn(x)
+            # 缓存路径：先 prefill 再增量
+            past = {}
+            pref = attn(x[:, :5], past=past)
+            last = attn(x[:, 5:6], past=past)
+        self.assertTrue(torch.allclose(torch.cat([pref, last], dim=1), full, atol=1e-5))
+        # 训练反传
+        model.train()
+        out = model(input_ids=ids, labels=ids)
+        out["loss"].backward()
+        p = model.layers[0].attn.alpha_proj.weight
+        self.assertIsNotNone(p.grad)
+        self.assertTrue(torch.isfinite(p.grad).all())
+        # 默认配置保持 DeltaNet，不产生 KDA 的 per-channel alpha 投影
+        base = FusionModel(FusionConfig.from_json(str(ROOT / "config_tiny.json")))
+        self.assertFalse(any(isinstance(m, KimiDeltaAttention) for m in base.modules()))
+        if hasattr(base.layers[0].attn, "alpha_proj"):
+            self.assertNotEqual(tuple(base.layers[0].attn.alpha_proj.weight.shape),
+                                (cfg.delta_heads * cfg.delta_head_dim, cfg.hidden_size))
 
 
 if __name__ == "__main__":
