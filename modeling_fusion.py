@@ -320,6 +320,10 @@ class FusionConfig:
     # 读取时即时反量化，索引器 idx_k 与循环状态仍保持原精度。默认关闭保持逐位一致。
     kv_cache_fp4: bool = False
     kv_fp4_group_size: int = 16
+    # FP4 KV 读取窗裁剪：仅当当前层走纯滑窗快路径时，从 FP4 存储只反量化本次注意力
+    # 真正可见的尾部窗口（max_window + 当前块 token 数），底层 packed/scale 仍保留完整
+    # 历史，不改变 KV cache 形状/快照/前缀复用语义；默认开启，可显式关闭做对照。
+    kv_fp4_window_tail: bool = True
     # ZAYA1.5 式自投机解码：0 关闭；>0 时为模型创建共享 lm_head 的块草稿头，
     # 不新增 draft KV cache，generate_self_speculative() 用同一套目标权重验证/生成。
     self_speculative_block_size: int = 0
@@ -958,6 +962,7 @@ class MLAttention(nn.Module):
                  use_rope: Optional[bool] = None):
         super().__init__()
         self.cfg = cfg
+        self.layer_idx = int(layer_idx)
         self.use_rope = cfg.use_rope if use_rope is None else bool(use_rope)
         self.n_heads = cfg.num_attention_heads
         self.head_dim = cfg.head_dim
@@ -1007,6 +1012,10 @@ class MLAttention(nn.Module):
         # 源层向同组后续目标层暴露本次前向的 plain K/V（不含 sink 槽）；前向结束即清理。
         self._last_k_plain = None
         self._last_v_plain = None
+        # 读取视图对应的完整历史长度与尾部起点：FP4 滑窗尾裁时 k/v 只是尾部视图，
+        # 位置偏移仍按完整历史计算；跨层 KV 共享目标层需要沿用源层的这两个元数据。
+        self._last_k_len = None
+        self._last_k_tail_start = 0
 
     def _attend_manual(self, q, k, v, keep):
         scores = torch.einsum("bhqd,bhkd->bhqk", q, k) / math.sqrt(self.head_dim)
@@ -1399,22 +1408,51 @@ class MLAttention(nn.Module):
         fp4_cache = past is not None and bool(past.get("_kv_fp4"))
         has_cache = past is not None and ("k" in past or "k_fp4_len" in past)
         lead = 1 if self.sink is not None else 0
+        tail_start = 0
         if shared_kv_target:
-            k_len = k_all.shape[2]
+            # 源层可能是 FP4 尾裁后的局部视图；完整历史长度与尾部偏移由源层元数据还原。
+            k_len = int(kv_source.get("k_len") or k_all.shape[2])
+            tail_start = int(kv_source.get("tail_start", 0) or 0)
         else:
             if fp4_cache:
                 # 底层存 packed uint8 + scale；这里返回的是本次读取用的反量化视图。
-                k_all = _cache_append(past, "k", k, dim=2, leading=lead)
-                v_all = _cache_append(past, "v", v, dim=2, leading=lead)
+                old_total = max(int(past.get("k_fp4_len", 0) or 0),
+                                int(past.get("v_fp4_len", 0) or 0))
+                full_total = old_total + t
+                tail_tokens = None
+                # 仅纯滑窗快路径（无外部 mask/跨层稀疏复用，索引器可跳过）不需要完整历史；
+                # 跨层 KV 共享时确保源层尾窗覆盖组内所有目标层的最大窗口，且关闭 index_reuse
+                # 以免目标层走非窗口 mask 路径（索引复用层需要完整历史 mask）。
+                if bool(getattr(self.cfg, "kv_fp4_window_tail", True)) and simple_window:
+                    windows = [int(self.window)]
+                    if self.kv_is_share_source:
+                        for i in range(self.cfg.num_hidden_layers):
+                            if i != self.layer_idx and self.cfg.mla_kv_source(i) == self.layer_idx:
+                                windows.append(int(self.cfg.window_for_layer(i)))
+                    tail_ok = (not self.kv_share_enabled) or (
+                        not self.cfg.index_reuse_enabled and all(w > 0 for w in windows)
+                    )
+                    max_window = max(windows) if windows else 0
+                    if tail_ok and max_window > 0:
+                        tail_tokens = min(full_total, max_window + t)
+                        tail_start = full_total - tail_tokens
+                k_all = _cache_append(past, "k", k, dim=2, leading=lead,
+                                      tail_tokens=tail_tokens)
+                v_all = _cache_append(past, "v", v, dim=2, leading=lead,
+                                      tail_tokens=tail_tokens)
+                k_len = full_total
             elif has_cache:
                 k_all = _cache_append(past, "k", k, dim=2, leading=lead)
                 v_all = _cache_append(past, "v", v, dim=2, leading=lead)
+                k_len = k_all.shape[2]
             else:
                 k_all, v_all = k, v
-            k_len = k_all.shape[2]
+                k_len = k_all.shape[2]
             # 源层暴露 plain K/V（供同组目标层读取）；前向结束后由 FusionModel 清理。
             self._last_k_plain = k_all
             self._last_v_plain = v_all
+        self._last_k_len = k_len
+        self._last_k_tail_start = tail_start
 
         self._last_reuse_mask = None
         # 纯因果+滑窗（无外部 mask、无跨层复用）且索引器 top-k 覆盖全部可见位置时：
@@ -1492,7 +1530,9 @@ class MLAttention(nn.Module):
             # 直接按 [B,T,H,V] 预分配并写入：返回后 reshape 给 o_proj 是零拷贝视图，
             # 省掉旧的 [B,H,T,V] -> [B,T,H*V] 整份转置拷贝。
             out_bt = q.new_empty(b, t, self.n_heads, self.v_head_dim)
-            out = self._attend_windowed(q, k_all, v_all, position_offset,
+            # FP4 尾裁时 k_all/v_all 是完整历史的尾部切片，查询位置需减去 tail_start
+            # 转成局部坐标；未尾裁或普通 cache 时 tail_start=0，保持原位置偏移。
+            out = self._attend_windowed(q, k_all, v_all, position_offset - tail_start,
                                         key_mask=key_mask, out_bt=out_bt)
             # 注意力输出已算完：q / k / v 局部引用（v 还可能间接持有整份 kv_b_proj
             # 输出缓冲）不再需要，o_proj 与门控前立即释放，避免与输出/投影结果重叠。
@@ -1835,8 +1875,13 @@ def fp4_dequantize(packed: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
 
 
 def _cache_append_fp4(past: dict, key: str, new: torch.Tensor, dim: int = 2,
-                      slack: int = 256, group_size: int = 16) -> torch.Tensor:
-    """FP4 主 KV 的增量追加：底层只保存 packed uint8 + scale，读取时反量化整段有效历史。"""
+                      slack: int = 256, group_size: int = 16,
+                      tail_tokens: Optional[int] = None) -> torch.Tensor:
+    """FP4 主 KV 的增量追加：底层只保存 packed uint8 + scale。
+
+    tail_tokens=None 时反量化完整有效历史；给定正整数时只反量化最后 tail_tokens
+    个 token 作为本次注意力读取视图（底层 packed/scale 与长度仍完整保留）。
+    """
     if dim != 2 or new.dim() != 4:
         raise ValueError("FP4 KV cache only supports [B,H,T,D] tensors appended on dim=2")
     gs = int(group_size)
@@ -1866,13 +1911,18 @@ def _cache_append_fp4(past: dict, key: str, new: torch.Tensor, dim: int = 2,
         past[packed_key].narrow(2, old_len, new.shape[2]).copy_(new_packed)
         past[scale_key].narrow(2, old_len, new.shape[2]).copy_(new_scale)
         past[len_key] = total
-        packed_view = past[packed_key].narrow(2, 0, total)
-        scale_view = past[scale_key].narrow(2, 0, total)
+        start = 0
+        count = total
+        if tail_tokens is not None:
+            count = max(0, min(int(tail_tokens), total))
+            start = total - count
+        packed_view = past[packed_key].narrow(2, start, count)
+        scale_view = past[scale_key].narrow(2, start, count)
         return fp4_dequantize(packed_view, scale_view, new.dtype, gs, last_dim=last_dim)
 
 
 def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int = 256,
-                  leading: int = 0) -> torch.Tensor:
+                  leading: int = 0, tail_tokens: Optional[int] = None) -> torch.Tensor:
     """为 KV cache 追加一段张量；容量不足时按 slack 预留缓冲，避免每步 torch.cat O(T^2) 拷贝。
 
     leading > 0 时在缓冲区最前面预留 ``leading`` 个零槽（例如 attention sink 的
@@ -1883,6 +1933,7 @@ def _cache_append(past: dict, key: str, new: torch.Tensor, dim: int, slack: int 
         return _cache_append_fp4(
             past, key, new, dim=dim, slack=slack,
             group_size=int(past.get("_kv_fp4_group_size", 16) or 16),
+            tail_tokens=tail_tokens,
         )
     old = past.get(key)
     if old is None:
@@ -3581,6 +3632,8 @@ class FusionModel(nn.Module):
                 shared_kv[layer_idx] = {
                     "k": layer.attn._last_k_plain,
                     "v": layer.attn._last_v_plain,
+                    "k_len": getattr(layer.attn, "_last_k_len", None),
+                    "tail_start": int(getattr(layer.attn, "_last_k_tail_start", 0) or 0),
                 }
             if self.loop_update_gates is not None and layer_idx in loop_prev:
                 # Gated Progressive Updates：y = prev + g*(y - prev)
@@ -3616,6 +3669,8 @@ class FusionModel(nn.Module):
                 if attn is not None and hasattr(attn, "_last_k_plain"):
                     attn._last_k_plain = None
                     attn._last_v_plain = None
+                    attn._last_k_len = None
+                    attn._last_k_tail_start = 0
             shared_kv.clear()
         if self.attn_res is not None:
             final_sources = attn_blocks + ([attn_partial] if attn_partial is not None else [])

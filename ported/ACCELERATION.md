@@ -1,7 +1,19 @@
-# 加速清单（2026-12-29 R28 更新：FP4 KV 反量化 LUT 热路径、长上下文尾裁 final norm / prefill_prefix 跳 lm_head）
+# 加速清单（2026-12-29 R29 更新：长上下文 FP4 KV 读取尾裁、只反量化滑窗可见尾部）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
+
+## 9. 2026-12-29 R29 已落地：长上下文 FP4 KV 读取尾裁（只反量化滑窗可见尾部）
+
+针对 `kv_cache_fp4=True` 的长上下文增量解码：此前每层每步都从 packed/scale 反量化**完整历史**，但配置中 MLA/SWA 层均走 `sliding_window=128` 的纯滑窗快路径，实际只需最近 `window + 当前块 token` 个 key/value。
+
+| # | 优化 | 落点 | 效果与验证 |
+|---|---|---|---|
+| R29-1 | **FP4 读取尾裁** | `FusionConfig.kv_fp4_window_tail=True`（默认开启，可关闭对照）；`_cache_append_fp4(..., tail_tokens=None)` 支持只返回尾部 `[total-tail, total)` 的反量化读取视图；`_cache_append` 透传 | 底层 packed uint8/scale 缓冲与 `k_fp4_len` 仍写完整历史，cache 形状、snapshot/prefix 复用不变；单 token 解码 T=4096、window=128 时每层只反量化 129 个 token 而非 4096 个；CPU 微基准（`bench_fast_paths.py` 实测）完整历史 3.096 ms → 尾裁 0.523 ms（约 5.9×），上下文越长收益越大 |
+| R29-2 | **位置偏移与共享 KV 元数据** | `MLAttention` 记录 `_last_k_len/_last_k_tail_start`；`FusionModel` 在共享 KV 源层→目标层传播 `k_len/tail_start`；`_attend_windowed` 使用局部 offset `position_offset - tail_start` | 跨层 KV 共享组内源层尾窗按组内最大窗口裁剪，目标层仍按完整历史位置索引；`index_reuse_enabled` 或窗口不一致/非滑窗路径自动保守关闭尾裁，避免非窗口 mask 缺历史 |
+| R29-3 | **测试与基准** | `ported/tests/test_ported.py` 新增 `TestR29Fp4WindowTail`；`ported/bench_fast_paths.py` 新增 `fp4_kv_decode_tail_vs_full_ms` | 对 `kv_share_group_size=1` 与 `=2` 两种配置，开启/关闭尾裁在相同权重、相同 tokens 下逐 logits `allclose` 一致，校验尾裁 spy 调用参数 ≤ 6、底层 `k_fp4_len` 均为完整 15 token；累计 **114 项单测通过** |
+
+**R29 验证**：`python3 -m unittest discover -s ported/tests -q` **114 项通过**；`python3 test_forward.py` 通过；`python3 ported/bench_fast_paths.py` 正常；`count_params.py` 参数不变（`config.json` 10028.63B/877.99B/880.27B，`config_capability.json` 10028.65B/878.01B/880.29B，`config_gpt_oss_4060_8g.json` 7.55B/0.67B/0.90B）。
 
 ## 8. 2026-12-29 R28 已落地：FP4 KV 反量化 LUT + 长上下文尾裁 final norm + prefill_prefix 跳过 lm_head
 

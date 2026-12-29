@@ -1892,3 +1892,58 @@ class TestR28PerfCostOptimizations(unittest.TestCase):
         self.assertIn("snapshot", entry)
         self.assertIn("tokens", entry)
         self.assertEqual(tuple(entry["tokens"].shape), (1, 12))
+
+
+class TestR29Fp4WindowTail(unittest.TestCase):
+    def _cfg(self, **overrides):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        cfg.kv_cache_fp4 = True
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_fp4_window_tail_matches_full_dequant_with_and_without_share(self):
+        import modeling_fusion as mf
+        from unittest import mock
+
+        for share in (1, 2):
+            torch.manual_seed(13 + share)
+            cfg_on = self._cfg(kv_share_group_size=share, kv_fp4_window_tail=True)
+            model_on = FusionModel(cfg_on).eval()
+            cfg_off = self._cfg(kv_share_group_size=share, kv_fp4_window_tail=False)
+            model_off = FusionModel(cfg_off).eval()
+            model_off.load_state_dict(model_on.state_dict())
+            ids = torch.randint(0, cfg_on.vocab_size, (1, 12))
+            with torch.no_grad():
+                out_on = model_on(input_ids=ids, use_cache=True, logits_to_keep=1,
+                                  return_hidden_states=False)
+                out_off = model_off(input_ids=ids, use_cache=True, logits_to_keep=1,
+                                    return_hidden_states=False)
+                cache_on = out_on["past_key_values"]
+                cache_off = out_off["past_key_values"]
+                self.assertTrue(torch.allclose(out_on["logits"], out_off["logits"],
+                                               atol=1e-5, rtol=1e-5))
+                tok = out_on["logits"][:, -1:].argmax(-1)
+                for _ in range(3):
+                    with mock.patch.object(mf, "_cache_append_fp4",
+                                           wraps=mf._cache_append_fp4) as spy:
+                        out_on = model_on(input_ids=tok, past_key_values=cache_on,
+                                          use_cache=True, logits_to_keep=1,
+                                          return_hidden_states=False)
+                    tail_calls = [c.kwargs.get("tail_tokens") for c in spy.call_args_list]
+                    self.assertTrue(any(v is not None and v <= 6 for v in tail_calls))
+                    with torch.no_grad():
+                        out_off = model_off(input_ids=tok, past_key_values=cache_off,
+                                            use_cache=True, logits_to_keep=1,
+                                            return_hidden_states=False)
+                    self.assertTrue(torch.allclose(out_on["logits"], out_off["logits"],
+                                                   atol=1e-5, rtol=1e-5))
+                    tok = out_on["logits"][:, -1:].argmax(-1)
+                # 底层 FP4 存储仍然保留完整历史长度，尾裁只影响读取视图，不改变 cache 形状。
+                self.assertEqual(int(cache_on.layers[0]["k_fp4_len"]), 15)
+                self.assertEqual(int(cache_off.layers[0]["k_fp4_len"]), 15)
+                self.assertNotIn("k", cache_on.layers[0])
+                self.assertTrue(self._cfg().kv_fp4_window_tail)

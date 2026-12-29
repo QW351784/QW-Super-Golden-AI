@@ -23,6 +23,7 @@ from modeling_fusion import (  # noqa: E402
     FusionConfig,
     FusionModel,
     MLAttention,
+    _cache_append_fp4,
     fp4_dequantize,
     fp4_quantize,
     Mamba2Block,
@@ -283,6 +284,25 @@ def main():
 
     ms = bench(fp4_dequant_once, 3, 20)
     res["fp4_kv_dequantize_ms"] = [round(ms, 3), 4.25]
+
+    # 12) FP4 KV 长上下文单 token 解码：完整历史反量化 vs 滑窗尾裁（T=4096, window=128）
+    def fp4_decode_ms(tail_tokens):
+        past = {"_kv_fp4": True, "_kv_fp4_group_size": 16, "_reserve_tokens": 8192}
+        old = torch.randn(1, 4, 4096, 16)
+        nxt = torch.randn(1, 4, 1, 16)
+        with torch.no_grad():
+            _cache_append_fp4(past, "k", old, dim=2, tail_tokens=None)
+            _cache_append_fp4(past, "v", old, dim=2, tail_tokens=None)
+
+        def step():
+            with torch.no_grad():
+                _cache_append_fp4(past, "k", nxt, dim=2, tail_tokens=tail_tokens)
+                _cache_append_fp4(past, "v", nxt, dim=2, tail_tokens=tail_tokens)
+
+        return bench(step, 5, 30)
+
+    a, b = fp4_decode_ms(None), fp4_decode_ms(129)
+    res["fp4_kv_decode_tail_vs_full_ms"] = [round(a, 3), round(b, 3), round(a / b, 2)]
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
