@@ -1,7 +1,20 @@
-# 加速清单（2026-12-29 R27 更新：gpt-oss 架构机制、MXFP4、gpt-oss-safeguard、Ada 式持久运行时）
+# 加速清单（2026-12-29 R28 更新：FP4 KV 反量化 LUT 热路径、长上下文尾裁 final norm / prefill_prefix 跳 lm_head）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
+
+## 8. 2026-12-29 R28 已落地：FP4 KV 反量化 LUT + 长上下文尾裁 final norm + prefill_prefix 跳过 lm_head
+
+直接针对长上下文推理显存/带宽与延迟热路径，保持数学结果等价、默认输出语义不变、锁定配置参数量不变。
+
+| # | 优化 | 落点 | 效果与验证 |
+|---|---|---|---|
+| R28-1 | **FP4 KV 反量化 LUT 热路径** | `modeling_fusion.py`：`_FP4_SIGNED_LEVELS` + `_fp4_tables(device)` 缓存；`fp4_dequantize()` 直接按低/高 nibble 查 16 项有符号 E2M1 表，按 group 维广播 scale | 移除旧实现的 `int64` 索引、正负号 `torch.where`、float32 多份中间量及整份 `repeat_interleave` scale；结果为位级一致；CPU 2×16×256×128 反量化 26.3 ms → 约 3.0 ms（约 8.9×），同时降低解码时临时显存峰值 |
+| R28-2 | **最终 RMSNorm 只算 logits 尾部** | `FusionModel.forward` 新增 `return_hidden_states=True` 参数；当推理、`labels is None` 且显式 `return_hidden_states=False` 时，只对 `x[:, t-keep:]` 做 `norm` + `lm_head`；`logits_to_keep=0` 时 norm/lm_head 都跳过 | `generate`（缓存/无缓存/分块 prefill）全链路传 `return_hidden_states=False`；长 prompt prefill 的最终 norm 从整段 `[B,T,D]` 降为 `[B,keep,D]`，省整段输出缓冲与一次归约；默认调用仍返回完整 `hidden_states`，训练/`labels`（MTP 需整段 hidden）走原路径 |
+| R28-3 | **前缀缓存跳过 lm_head/norm** | `FusionModel.prefill_prefix()` 固定传入 `logits_to_keep=0, return_hidden_states=False` | 前缀缓存只消费 KV/状态快照，不再计算整段 `[B,T,V]` 巨型 logits 与最终 norm；不改变快照内容与恢复语义 |
+| R28-4 | **测试与基准** | `ported/tests/test_ported.py` 新增 `TestR28PerfCostOptimizations` 3 项；`ported/bench_fast_paths.py` 新增 `fp4_kv_dequantize_ms` | 验证 LUT 全部 16 nibble 精确值 + 分组 scale 广播、尾部 norm 与默认/完整输出等价、`prefill_prefix` 不调用 `lm_head`；累计 **113 项单测通过** |
+
+**R28 验证**：`python3 -m unittest discover -s ported/tests -q` **113 项通过**；`python3 test_forward.py` 通过；`python3 ported/bench_fast_paths.py` 正常并输出 `fp4_kv_dequantize_ms`；`count_params.py` 三份配置与锁定参数不变（`config.json` 10028.63B/877.99B/880.27B，`config_capability.json` 10028.65B/878.01B/880.29B，`config_gpt_oss_4060_8g.json` 7.55B/0.67B/0.90B）。
 
 ## 7. 2026-12-29 R27 已落地：gpt-oss 开源机制 + gpt-oss-safeguard + Ada 式持久运行时
 

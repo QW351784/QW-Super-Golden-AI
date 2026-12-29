@@ -1839,3 +1839,56 @@ class TestR27GptOssAndAdaPersistent(unittest.TestCase):
         self.assertEqual(res3["step_count"], 2)
         with self.assertRaises(ValueError):
             PersistentTaskState("x", "goal", thinking_level="invalid")
+
+
+class TestR28PerfCostOptimizations(unittest.TestCase):
+    def test_fp4_dequantize_lut_exact_and_group_scale(self):
+        # nibble 0..15 对应有符号 E2M1 值：0..7 为正，8..15 为负（8 = -0）。
+        levels = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+        signed = list(levels) + [-v for v in levels]
+        nibbles = torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 16)
+        packed = nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)
+        scale = torch.ones(1, 1, 1, 1, dtype=torch.float16)
+        y = fp4_dequantize(packed, scale, torch.float32, group_size=16, last_dim=16)
+        expected = torch.tensor(signed, dtype=torch.float32).reshape(1, 1, 1, 16)
+        self.assertTrue(torch.equal(y, expected))
+
+        # 32 个权重按 16 一组共享 scale：验证 scale 沿 group 维广播而不是逐元素 repeat 出错。
+        nib2 = torch.arange(16, dtype=torch.uint8).repeat(1, 1, 1, 2)
+        packed2 = nib2[..., 0::2] | (nib2[..., 1::2] << 4)
+        scale2 = torch.tensor([0.5, 2.0], dtype=torch.float16).reshape(1, 1, 1, 2)
+        y2 = fp4_dequantize(packed2, scale2, torch.float32, group_size=16, last_dim=32)
+        base = torch.tensor(signed * 2, dtype=torch.float32).reshape(1, 1, 1, 32)
+        expected2 = base * torch.tensor([0.5] * 16 + [2.0] * 16).reshape(1, 1, 1, 32)
+        self.assertTrue(torch.equal(y2, expected2))
+
+    def test_tail_only_final_norm_equivalence_and_hidden_toggle(self):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        torch.manual_seed(11)
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (2, 12))
+        with torch.no_grad():
+            full = model(input_ids=ids, logits_to_keep=1)
+            fast = model(input_ids=ids, logits_to_keep=1, return_hidden_states=False)
+            self.assertEqual(tuple(full["hidden_states"].shape[:2]), (2, 12))
+            self.assertIsNone(fast["hidden_states"])
+            self.assertTrue(torch.allclose(full["logits"], fast["logits"], atol=1e-5, rtol=1e-5))
+            zero = model(input_ids=ids, logits_to_keep=0, return_hidden_states=False)
+            self.assertIsNone(zero["logits"])
+            self.assertIsNone(zero["hidden_states"])
+            # 未指定 logits_to_keep 时，return_hidden_states=False 不影响默认完整输出。
+            normal = model(input_ids=ids, return_hidden_states=False)
+            self.assertIsNotNone(normal["hidden_states"])
+            self.assertEqual(tuple(normal["logits"].shape), (2, 12, cfg.vocab_size))
+
+    def test_prefill_prefix_skips_lm_head_projection(self):
+        from unittest import mock
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        torch.manual_seed(12)
+        model = FusionModel(cfg).eval()
+        ids = torch.randint(0, cfg.vocab_size, (1, 12))
+        with mock.patch.object(model.lm_head, "forward", side_effect=AssertionError("lm_head called")):
+            entry = model.prefill_prefix(ids)
+        self.assertIn("snapshot", entry)
+        self.assertIn("tokens", entry)
+        self.assertEqual(tuple(entry["tokens"].shape), (1, 12))

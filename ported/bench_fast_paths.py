@@ -23,6 +23,8 @@ from modeling_fusion import (  # noqa: E402
     FusionConfig,
     FusionModel,
     MLAttention,
+    fp4_dequantize,
+    fp4_quantize,
     Mamba2Block,
     MoE,
     RMSNorm,
@@ -270,6 +272,17 @@ def main():
 
     a, b = bench(attn_masked_full, 2, 8), bench(attn_masked_windowed, 2, 8)
     res["masked_windowed_prefill_attention_vs_full_ms"] = [round(a, 2), round(b, 2), round(a / b, 2)]
+
+    # 11) FP4 KV 反量化（LUT + 分组 scale 广播，长上下文解码热路径）
+    qx = torch.randn(2, 16, 256, 64)
+    qp, qs = fp4_quantize(qx, 16)
+
+    def fp4_dequant_once():
+        with torch.no_grad():
+            return fp4_dequantize(qp, qs, qx.dtype, group_size=16, last_dim=64)
+
+    ms = bench(fp4_dequant_once, 3, 20)
+    res["fp4_kv_dequantize_ms"] = [round(ms, 3), 4.25]
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
 

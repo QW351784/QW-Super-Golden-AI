@@ -1754,6 +1754,22 @@ def chunked_kda_rule(
 
 _FP4_ABS_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+# 4bit nibble = 符号位(bit3) + 幅度编码(低3位)，直接查 16 项有符号表即可完成反量化，
+# 避免旧实现里 nib 展开后额外的 idx/sign/torch.where 和多份 float32 中间张量。
+_FP4_SIGNED_LEVELS = tuple(_FP4_ABS_LEVELS) + tuple(-v for v in _FP4_ABS_LEVELS)
+# 按设备缓存两张 7/16 项只读小表，避免每个层/每步解码都从 CPU 重新创建并拷贝到设备。
+_FP4_TABLE_CACHE = {}
+
+
+def _fp4_tables(device: torch.device):
+    entry = _FP4_TABLE_CACHE.get(device)
+    if entry is None:
+        entry = (
+            torch.tensor(_FP4_MIDPOINTS, device=device, dtype=torch.float32),
+            torch.tensor(_FP4_SIGNED_LEVELS, device=device, dtype=torch.float32),
+        )
+        _FP4_TABLE_CACHE[device] = entry
+    return entry
 
 
 def fp4_quantize(x: torch.Tensor, group_size: int = 16):
@@ -1779,7 +1795,7 @@ def fp4_quantize(x: torch.Tensor, group_size: int = 16):
     # 每组最大值映射到 E2M1 最大值 6；极小值给一个下界防止除零。
     scale = groups.abs().amax(dim=-1).clamp_min(1e-8) / 6.0
     q = (groups / scale.unsqueeze(-1)).clamp(-6.0, 6.0)
-    mids = torch.tensor(_FP4_MIDPOINTS, device=x.device, dtype=torch.float32)
+    mids = _fp4_tables(x.device)[0]
     idx = torch.bucketize(q.abs().contiguous(), mids, right=False).clamp_(0, 7).to(torch.uint8)
     sign = (q < 0).to(torch.uint8) << 3
     nib = (idx | sign).reshape(*x.shape[:-1], padded_last)
@@ -1789,20 +1805,32 @@ def fp4_quantize(x: torch.Tensor, group_size: int = 16):
 
 def fp4_dequantize(packed: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype,
                    group_size: int = 16, last_dim: Optional[int] = None) -> torch.Tensor:
-    """把 fp4_quantize 的 uint8 packed + scale 还原成指定 dtype 的浮点张量。"""
+    """把 fp4_quantize 的 uint8 packed + scale 还原成指定 dtype 的浮点张量。
+
+    低/高 nibble 直接查 16 项有符号 E2M1 表（索引 0..7 为正、8..15 为负），
+    再按 ``group_size`` 分组广播 scale，避免展开 sign/idx 与整份 repeat_interleave
+    scale 缓冲；结果与逐项反量化位级一致，长上下文 FP4 KV 解码时显著降低延迟与
+    峰值临时内存。
+    """
     if group_size < 1:
         raise ValueError("group_size must be >= 1")
-    lo = packed & 0x0F
-    hi = (packed >> 4) & 0x0F
-    nib = torch.stack([lo, hi], dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
-    idx = (nib & 0x07).long()
-    levels = torch.tensor(_FP4_ABS_LEVELS, device=packed.device, dtype=torch.float32)
-    mag = levels[idx]
-    sign = torch.where((nib & 0x08) != 0, -1.0, 1.0)
-    vals = mag * sign
-    vals = vals * scale.float().repeat_interleave(int(group_size), dim=-1)
-    if last_dim is not None:
-        vals = vals[..., : int(last_dim)]
+    lo = (packed & 0x0F).long()
+    hi = ((packed >> 4) & 0x0F).long()
+    table = _fp4_tables(packed.device)[1]
+    vals = torch.stack((table[lo], table[hi]), dim=-1).reshape(
+        *packed.shape[:-1], packed.shape[-1] * 2
+    )
+    n = vals.shape[-1] if last_dim is None else min(int(last_dim), vals.shape[-1])
+    if n <= 0:
+        return vals[..., :n].to(dtype=dtype)
+    vals = vals[..., :n]
+    groups = (n + group_size - 1) // group_size
+    padded = groups * group_size
+    if padded > n:
+        vals = F.pad(vals, (0, padded - n))
+    vals = vals.reshape(*vals.shape[:-1], groups, group_size)
+    vals = vals * scale.float()[..., :groups].unsqueeze(-1)
+    vals = vals.reshape(*vals.shape[:-2], padded)[..., :n]
     return vals.to(dtype=dtype)
 
 
@@ -3435,6 +3463,7 @@ class FusionModel(nn.Module):
         thinking_level: Optional[str] = None,
         thinking_budget_tokens: Optional[int] = None,
         logits_to_keep: Optional[int] = None,
+        return_hidden_states: bool = True,
         **kwargs,
     ):
         level = normalize_thinking_level(
@@ -3609,19 +3638,37 @@ class FusionModel(nn.Module):
                         [seq.new_zeros(seq.shape[0], n - seq.shape[1]), seq], dim=1
                     )
 
-        hidden = self.norm(x)
-        logits_keep = logits_to_keep
-        if logits_keep is None:
-            logits = self.lm_head(hidden)
-        elif logits_keep == 0:
-            # 长 prompt 分块 prefill 的中间块不需要 lm_head 输出。
-            logits = None
+        # 推理且调用方明确不需要 hidden_states 时，只对需要 logits 的尾部 token
+        # 做最终 RMSNorm：长 prompt 的最终 norm 从整段 [B,T,D] 降为 [B,keep,D]，
+        # 既省一次整段归约，也避免多驻留一份整段为 hidden_states 的激活/归一化张量；
+        # logits_to_keep=0（分块 prefill 中间块）连 norm/lm_head 都整个跳过。
+        # 训练/带 labels（MTP 需要整段 hidden）与默认调用保持原有输出语义。
+        tail_only_logits = (
+            not return_hidden_states and not torch.is_grad_enabled()
+            and not self.training and labels is None and logits_to_keep is not None
+        )
+        if tail_only_logits:
+            if logits_to_keep == 0:
+                hidden = None
+                logits = None
+            else:
+                keep = min(int(logits_to_keep), t)
+                hidden = self.norm(x[:, t - keep:])
+                logits = self.lm_head(hidden)
         else:
-            keep = min(logits_keep, t)
-            logits = self.lm_head(hidden[:, t - keep:])
+            hidden = self.norm(x)
+            logits_keep = logits_to_keep
+            if logits_keep is None:
+                logits = self.lm_head(hidden)
+            elif logits_keep == 0:
+                # 长 prompt 分块 prefill 的中间块不需要 lm_head 输出。
+                logits = None
+            else:
+                keep = min(logits_keep, t)
+                logits = self.lm_head(hidden[:, t - keep:])
 
         mtp_logits = []
-        mtp_loss = hidden.new_zeros(())
+        mtp_loss = (hidden if hidden is not None else x).new_zeros(())
         if self.training or labels is not None:
             for i, module in enumerate(self.mtp):
                 # h_t 拼接 emb(x_{t+i+1})，预测 x_{t+i+2}
@@ -3638,7 +3685,7 @@ class FusionModel(nn.Module):
 
         out = {
             "logits": logits,
-            "hidden_states": hidden,
+            "hidden_states": None if tail_only_logits else hidden,
             "mtp_logits": mtp_logits,
             "thinking_level": level,
             "thinking_budget_tokens": budget,
@@ -3669,8 +3716,12 @@ class FusionModel(nn.Module):
         passes = self.cfg.loop_passes_for_thinking(level)
         schedule = tuple(self.cfg.execution_schedule(loop_passes=passes))
         kwargs.pop("use_cache", None)
+        # 前缀缓存只消费 KV/状态快照，不消费 logits/hidden；跳过最终 norm 与整个
+        # 前缀的 lm_head 投影（长上下文下可省 [B,T,V] 巨型 logits 与一次整段 norm）。
+        kwargs.pop("logits_to_keep", None)
         out = self.forward(
-            input_ids=input_ids, use_cache=True, thinking_level=level, **kwargs
+            input_ids=input_ids, use_cache=True, thinking_level=level,
+            logits_to_keep=0, return_hidden_states=False, **kwargs
         )
         return {
             "tokens": input_ids.detach().clone(),
@@ -3709,7 +3760,7 @@ class FusionModel(nn.Module):
                     out = self.forward(
                         input_ids=ids, use_cache=False,
                         thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
-                        logits_to_keep=1,
+                        logits_to_keep=1, return_hidden_states=False,
                     )
                     nxt = out["logits"][:, -1].argmax(dim=-1, keepdim=True)
                     ids = torch.cat([ids, nxt], dim=1)
@@ -3741,6 +3792,7 @@ class FusionModel(nn.Module):
                         input_ids=prompt_ids[:, start:end], past_key_values=cache, use_cache=True,
                         thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
                         logits_to_keep=1 if end == prompt_len else 0,
+                        return_hidden_states=False,
                     )
                     if end == prompt_len:
                         first_logits = out["logits"]
@@ -3748,7 +3800,7 @@ class FusionModel(nn.Module):
                 out = self.forward(
                     input_ids=prompt_ids, past_key_values=cache, use_cache=True,
                     thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
-                    logits_to_keep=1,
+                    logits_to_keep=1, return_hidden_states=False,
                 )
                 first_logits = out["logits"]
             generated = [first_logits[:, -1:].argmax(dim=-1)]
@@ -3756,7 +3808,7 @@ class FusionModel(nn.Module):
                 out = self.forward(
                     input_ids=generated[-1], past_key_values=cache, use_cache=True,
                     thinking_level=level, thinking_budget_tokens=thinking_budget_tokens,
-                    logits_to_keep=1,
+                    logits_to_keep=1, return_hidden_states=False,
                 )
                 generated.append(out["logits"][:, -1:].argmax(dim=-1))
             return torch.cat([input_ids, *generated], dim=1)

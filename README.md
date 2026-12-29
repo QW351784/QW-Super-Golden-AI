@@ -93,6 +93,8 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 2026-12-27 R26 能力增强（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：接入 **Kimi K3 Normalized LatentMoE**（`moe_latent_norm=True`，路由专家聚合后的 latent 先经 RMSNorm 再上投影，能力配置已启用，每 MoE 层新增 `moe_latent_size` 个 RMSNorm 权重）和 **Kimi K3 KDA 通道级遗忘门**（`attn_types` 可用 `"kda"` 选择 `KimiDeltaAttention`：`alpha∈(0,1)^{Dk}` 通道级 decay，`-5·sigmoid(exp(A_log)·z+bias)` 参数化，`chunked_kda_rule` 分块参考实现，状态 `[B,H,Dk,Dv]` 进 KV cache；默认配置不启用、锁定参数量不变）。新增 3 项单测；`config_capability.json` 总参/激活仍显示为 10028.65B / 878.01B / 880.29B，锁定 `config.json` 仍为 10028.63B / 877.99B / 880.27B。
 
 2026-12-29 R27 GPT 开源机制 + Ada 式持久能力（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)、[`ported/recipes/gpt_oss_ada_merge.json`](ported/recipes/gpt_oss_ada_merge.json)）：接入 **OpenAI gpt-oss-120b/20b** 的公开机制——交替带状 SWA-128/全局注意力（`gpt_oss_attn_types` / `gpt_oss_layer_windows`）、clamped SwiGLU（`gpt_oss_swiglu=True`，`gate≤7, up∈[-7,7], (up+1)·gate·σ(1.702·gate)`）、MoE top-k 原始 logits softmax 与可学习 router bias（`gpt_oss_router_softmax=True, gpt_oss_router_bias=True`）、**MXFP4** 权重压缩参考（`ported/adapters/mxfp4.py`，E2M1 + block-32 E8M0，4.25 bit/权重）；接 **gpt-oss-safeguard** 政策护栏适配器（`ported/adapters/gpt_oss.py`：政策即输入、developer/user 角色隔离、low/medium/high 推理力度、结构化裁决与审计）；并按 GPT-Ada 公开能力方向新增 **PersistentLongHorizonRuntime**（`ported/adapters/persistent.py`：持久任务状态、checkpoint/resume、plan→execute→verify→reflect/replan、步数/token 预算与失败熔断、可选接 `RecursiveContextManager`/`PersistentKernel`/`HyMemoryLite`），不复制闭源权重。新增 `config_gpt_oss_4060_8g.json` 示范配置；默认配置与锁定 10T/4060 参数/预算文件均未改。新增 6 项单测，累计 110 项通过。
+
+2026-12-29 R28 性能/成本优化（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：**FP4 KV 反量化解码热路径**改为 16 项有符号 E2M1 查表 + 分组 scale 广播，去掉旧路径的 `int64` 索引、`torch.where` 符号张量与整份 `repeat_interleave` scale 缓冲，**位级一致**，CPU 同规模反量化基准 26.3 ms → 约 3.0 ms（约 8.9×）；**长上下文最终 RMSNorm 尾裁**：新增 `return_hidden_states=False` 与 `logits_to_keep` 配合，只对需要 logits 的尾部 token 做最终 norm（`logits_to_keep=0` 全跳过），`generate`/分块 prefill 全链路启用，避免为 `[B,T,D]` 整段 hidden/归一化张量多分配一次；**`prefill_prefix` 前缀缓存**跳过整段 `lm_head` 与前缀 norm（只产出 KV/状态快照），避免 `[B,T,V]` 巨型 logits 投影。默认调用与锁定 `config.json` / `config_capability.json` 参数与行为不变；新增 3 项 R28 单测，累计 **113 项**通过。
 2026-12-26 R2 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)）：**Ling-3.3-flash** 7:1 KDA/CSA 配比 helper 与 DSpark 多层隐状态草稿器（`DSparkMultiLayerDrafter`）、**GLM-5.4** 循环索引复用（`loop_reuse_index`）与渐进门控（`loop_progressive_gate`）、**GroupClip** 解耦梯度裁剪（`group_clip_grad_norm_`，支持 `--group-clip`）、QSA 无 mask 快速路径；默认全部关闭，不改锁定 4060 参数。
 
 2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。
@@ -101,9 +103,9 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 | 范围 | 行数 |
 |---|---:|
-| `modeling_fusion.py`（模型本体） | **3,841 行** |
-| 核心 Python（模型 + 统计 + 测试入口 + `train/distill` + `ported/adapters/`，25 个文件） | **7,942 行** |
-| 仓内 QW 自有文件（不含 `ported/vendor/` 与 `.git`，193 个文件） | **47,343 行** |
+| `modeling_fusion.py`（模型本体） | **3,893 行** |
+| 核心 Python（模型 + 统计 + 测试入口 + `train/distill` + `ported/adapters/`，25 个文件） | **7,995 行** |
+| 仓内 QW 自有文件（不含 `ported/vendor/` 与 `.git`，193 个文件） | **47,477 行** |
 
 `ported/vendor/` 另有 113 个参考副本文件（其中 36 个 Python 文件共 21,720 行，含 DeepSeek-V4.1-Flash-1214 的 9 个 Python 文件 4,615 行），保留原许可，不计入 QW 主体行数。
 
