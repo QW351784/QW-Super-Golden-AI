@@ -1,7 +1,22 @@
-# 加速清单（2026-12-26 R3 更新：Muse/Ergo 4:1 混合+NoPE、Ergo ReLU²/专家 RMSNorm/QK-Norm、Mistral 5 GDP、DFlash2 批预算、Nanbeige OPD、Sage-Evolve 观测）
+# 加速清单（2026-12-29 R27 更新：gpt-oss 架构机制、MXFP4、gpt-oss-safeguard、Ada 式持久运行时）
 
 > 目标：给 QW超级黄金AI 收集“能搬的加速小招”。分为结构级 / 推理引擎级 / 量化与硬件级。
 > 数字来自各家 README、论文与公开评测；标注“厂商口径”的未在本机复现。
+
+## 7. 2026-12-29 R27 已落地：gpt-oss 开源机制 + gpt-oss-safeguard + Ada 式持久运行时
+
+把 OpenAI gpt-oss 的开源机制与 gpt-oss-safeguard 政策护栏接进 QW；按 GPT-Ada 公开能力方向补一个持久长程运行时参考。**默认配置、锁定 10T / 4060 参数与预算文件不变**。
+
+| # | 机制 | 落点 | 实现与结果 |
+|---|---|---|---|
+| R27-1 | **gpt-oss 注意力与 SwiGLU** | `gpt_oss_attn_types()` / `gpt_oss_layer_windows()`；`FusionConfig.gpt_oss_swiglu=False, gpt_oss_swiglu_alpha=1.702, gpt_oss_swiglu_limit=7.0`；`gpt_oss_clamped_swiglu_activation()`；`Expert` 稠密/MoE/共享专家接入 | 交替 SWA-128/全局 MLA；clamped SwiGLU：`gate=clamp(g,max=7), up=clamp(u,[-7,7]), (up+1)*gate*sigmoid(1.702*gate)`，不增参数；与 `situ_glu`/`moe_relu2` 互斥；默认关闭保持原逐位路径 |
+| R27-2 | **gpt-oss MoE 路由** | `FusionConfig.gpt_oss_router_softmax=False, gpt_oss_router_bias=False`；`MoE` 路由线性层可选 bias；forward 与 `add_into_residual` 共用 top-k 原始 logits softmax 路径 | top-k 选择用 `logits + router_bias`，权重取被选原始 logits 的 softmax；启用 bias 时每 MoE 层新增 `n_routed_experts` 参数；与 Quantile Balancing 互斥 |
+| R27-3 | **MXFP4 权重压缩参考** | `ported/adapters/mxfp4.py`：E2M1（0/0.5/1/1.5/2/3/4/6）+ block-32 E8M0 2 的幂 scale；`mxfp4_quantize/dequantize/roundtrip/storage_bytes` | 4bit codes 打包 uint8 + 1byte/32 scale = 4.25 bit/权重；随机 4×128 门禁 cosine≈0.9929、rel_L2≈0.1189；不改变默认权重 |
+| R27-4 | **gpt-oss-safeguard 政策护栏** | `ported/adapters/gpt_oss.py`：`build_policy_prompt`、`build_safeguard_messages`、`parse_safeguard_verdict`、`GptOssSafeguardClassifier`、`SafeguardAuditRecord` | 政策四段（Instructions/Definitions/Violates+Safe/Examples）+ 输出格式重复；system Reasoning low/medium/high、developer 放政策、user 放内容；结构化 JSON 裁决 + 理由 + 可选条款/置信度 + 审计轨迹；不下载权重 |
+| R27-5 | **Ada 式持久长程运行时** | `ported/adapters/persistent.py`：`PersistentTaskState`、`PersistentStep`、`PersistentLongHorizonRuntime`；可选接 `RecursiveContextManager`/`PersistentKernel`/`HyMemoryLite` | 持久任务状态（目标/验收/计划/步骤/工件/教训/五档思考级别）+ 原子 JSON checkpoint/resume；plan→execute→verify→reflect/replan 循环；步数/token 预算、连续失败熔断；每次验证失败写入教训并重规划；不复制闭源权重 |
+| R27-6 | **配置与测试** | 新增 `config_gpt_oss_4060_8g.json`（24 层交替 SWA/MLA、clamped SwiGLU、softmax 路由+bias；7.55B/0.67B/0.90B）；`count_params.py` 支持 swa 层与可选 router bias；`ported/recipes/gpt_oss_ada_merge.json` | 新增 `TestR27GptOssAndAdaPersistent` 6 项：helpers/公式/Expert、路由 softmax+推理路径+参数量差、注意力模式 cache/no-cache+示范配置、safeguard 政策/解析/审计、MXFP4 roundtrip/存储、持久运行时 checkpoint/resume/失败重规划/熔断 |
+
+**R27 验证**：`python3 -m unittest discover -s ported/tests -q` **110 项全部通过**；`python3 test_forward.py` 通过；`python3 ported/bench_fast_paths.py` 正常；`count_params.py config.json` → **10028.63B / 877.99B / 880.27B**，`config_capability.json` → **10028.65B / 878.01B / 880.29B**，`config_gpt_oss_4060_8g.json` → **7.55B / 0.67B / 0.90B**；未修改 `config.json`、`config_ollama_4060.json`、`config_4060_8g.json`、`config_hybrid_4060_16g.json`、`vram_budget.py`、`ollama_port.py`、`ported/tests/test_ollama_port.py`。
 
 ## 6. 2026-12-27 R26 已落地：Kimi K3 Normalized LatentMoE + KDA 通道级遗忘门
 

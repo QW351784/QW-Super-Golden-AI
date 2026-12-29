@@ -56,6 +56,7 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | **Nemotron-3.5** | Mamba-2 混合层 + 单机吞吐（长上下文 KV 显存已被 1214 接管） | Mamba-2 层（24/96），与 DeltaNet 组成 72:24 的线性:全注意力配比 |
 | **Gemma-4-31B** | 单卡通用智能（1214 自部署需约 614GB 显存，抢不走） | 训练早期强数据清洗与小模型蒸馏策略（配方层面） |
 | **OLMo-3.1** | 全流程可复现（1214 未公开训练数据与流程） | 全开源数据、每 10B token 存 checkpoint、训练日志与评测全公开 |
+| **OpenAI gpt-oss / gpt-oss-safeguard**（Apache-2.0，2025-08-05；safeguard 2026-12） | 开放权重推理/政策护栏；交替 SWA-128/全注意力、clamped SwiGLU、top-k softmax 路由、MXFP4、政策即输入结构化裁决 | `modeling_fusion.py`：`gpt_oss_attn_types/layer_windows`、`gpt_oss_swiglu`、`gpt_oss_router_softmax/bias`；`ported/adapters/mxfp4.py`；`ported/adapters/gpt_oss.py`（`build_policy_prompt`、`GptOssSafeguardClassifier`）；不复制权重 |
 | **INTELLECT-4**（2026-12-18，MIT） | 递归语言模型 / 长任务上下文自管理（284B/13B，1M） | `ported/adapters/recursive_agent.py`：`RecursiveContextManager`（摘要块 + 父链）、`PersistentKernel`（持久命名空间，默认不执行外部代码）、`RecursiveAgent`（code/subagent/answer） |
 | **Hydra 1 Flash**（2026-12-16，MIT） | 异步多智能体共享消息板（321B，288 专家选 8） | `ported/adapters/multi_agent.py`：`SharedMessageBoard`、`Peer`、`HydraSwarm` 轮次协作与投票聚合 |
 | **Nemotron-Labs Cascade-3-30B-A3B**（2026-12-18，OpenMDW-1.1） | 23 Mamba + 23 MoE + 6 attention 的 52 层配比（31.6B/3B，1M） | 仅配方记录：`ported/recipes/more_open_models_2026-12-26.json`；训练类 Cascade RL/MOPD 不并入 |
@@ -90,6 +91,8 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 2026-12-27 R25 能力增强（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：接入 **DeepSeek-V4.1-Flash Single-Pass mHC**（`hc_single_pass=True`，本层输入消费上一层 `A_{l-1}`，写入时只对当前流做一次 `H(X_l)` 得 `B_l/C_l/A_l`，不增参数）、**Kimi K3 Block AttnRes**（`attn_res_block_size=12` 可选，深度维 RMSNorm softmax 残差，状态 O(Ld)→O(Nd)，与多流 mHC 互斥）、**SiTU-GLU**（`situ_glu=True, situ_beta_gate=4.0, situ_beta_up=25.0`，fp32 平滑有界激活 `|y|≤100`，不增参数）和 **Quantile Balancing**（`moe_quantile_balancing=True`，bias 只影响 top-k 选择、权重取原始分数，训练步后自动用余量 `(1-k/n)` 分位点刷新 `router_bias`）。`config_capability.json` 联动启用 Single-Pass mHC / SiTU-GLU / Quantile Balancing；锁定 `config.json` 与 4060 配置不变，参数量仍为 10028.63B / 877.99B / 880.27B（能力配置 10028.65B / 878.01B / 880.29B）。新增 4 项单测。
 
 2026-12-27 R26 能力增强（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)）：接入 **Kimi K3 Normalized LatentMoE**（`moe_latent_norm=True`，路由专家聚合后的 latent 先经 RMSNorm 再上投影，能力配置已启用，每 MoE 层新增 `moe_latent_size` 个 RMSNorm 权重）和 **Kimi K3 KDA 通道级遗忘门**（`attn_types` 可用 `"kda"` 选择 `KimiDeltaAttention`：`alpha∈(0,1)^{Dk}` 通道级 decay，`-5·sigmoid(exp(A_log)·z+bias)` 参数化，`chunked_kda_rule` 分块参考实现，状态 `[B,H,Dk,Dv]` 进 KV cache；默认配置不启用、锁定参数量不变）。新增 3 项单测；`config_capability.json` 总参/激活仍显示为 10028.65B / 878.01B / 880.29B，锁定 `config.json` 仍为 10028.63B / 877.99B / 880.27B。
+
+2026-12-29 R27 GPT 开源机制 + Ada 式持久能力（详见 [`ported/ACCELERATION.md`](ported/ACCELERATION.md)、[`ported/recipes/gpt_oss_ada_merge.json`](ported/recipes/gpt_oss_ada_merge.json)）：接入 **OpenAI gpt-oss-120b/20b** 的公开机制——交替带状 SWA-128/全局注意力（`gpt_oss_attn_types` / `gpt_oss_layer_windows`）、clamped SwiGLU（`gpt_oss_swiglu=True`，`gate≤7, up∈[-7,7], (up+1)·gate·σ(1.702·gate)`）、MoE top-k 原始 logits softmax 与可学习 router bias（`gpt_oss_router_softmax=True, gpt_oss_router_bias=True`）、**MXFP4** 权重压缩参考（`ported/adapters/mxfp4.py`，E2M1 + block-32 E8M0，4.25 bit/权重）；接 **gpt-oss-safeguard** 政策护栏适配器（`ported/adapters/gpt_oss.py`：政策即输入、developer/user 角色隔离、low/medium/high 推理力度、结构化裁决与审计）；并按 GPT-Ada 公开能力方向新增 **PersistentLongHorizonRuntime**（`ported/adapters/persistent.py`：持久任务状态、checkpoint/resume、plan→execute→verify→reflect/replan、步数/token 预算与失败熔断、可选接 `RecursiveContextManager`/`PersistentKernel`/`HyMemoryLite`），不复制闭源权重。新增 `config_gpt_oss_4060_8g.json` 示范配置；默认配置与锁定 10T/4060 参数/预算文件均未改。新增 6 项单测，累计 110 项通过。
 2026-12-26 R2 追加（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)）：**Ling-3.3-flash** 7:1 KDA/CSA 配比 helper 与 DSpark 多层隐状态草稿器（`DSparkMultiLayerDrafter`）、**GLM-5.4** 循环索引复用（`loop_reuse_index`）与渐进门控（`loop_progressive_gate`）、**GroupClip** 解耦梯度裁剪（`group_clip_grad_norm_`，支持 `--group-clip`）、QSA 无 mask 快速路径；默认全部关闭，不改锁定 4060 参数。
 
 2026-12-26 追加融合（详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26.md) 与 [`ported/recipes/more_open_models_2026-12-26.json`](ported/recipes/more_open_models_2026-12-26.json)）：**Qwen4 QSA / 四残差流 / PLE / GateFloor**、**NoPE**、**Gemma 4 5:1 与 OLmicro 4:1 配比 helper**、**Inkling loop message gate**，以及 **INTELLECT-4 递归上下文适配器**和 **Hydra 1 Flash 共享消息板适配器**；以上均为可选/默认关闭字段，不改锁定 4060 参数。
@@ -98,9 +101,9 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 
 | 范围 | 行数 |
 |---|---:|
-| `modeling_fusion.py`（模型本体） | **686 行** |
-| QW 主体 Python（模型 + 统计 + 测试 + `train_qw.py` + `ported/adapters/`，15 个文件） | **2,024 行** |
-| 含 README、配置、许可、配方、训练日志（不含 `ported/vendor/`，34 个文件） | **3,187 行** |
+| `modeling_fusion.py`（模型本体） | **3,841 行** |
+| 核心 Python（模型 + 统计 + 测试入口 + `train/distill` + `ported/adapters/`，25 个文件） | **7,942 行** |
+| 仓内 QW 自有文件（不含 `ported/vendor/` 与 `.git`，193 个文件） | **47,343 行** |
 
 `ported/vendor/` 另有 113 个参考副本文件（其中 36 个 Python 文件共 21,720 行，含 DeepSeek-V4.1-Flash-1214 的 9 个 Python 文件 4,615 行），保留原许可，不计入 QW 主体行数。
 
@@ -113,6 +116,7 @@ DeepSeek-V4.1-Flash-1214 升级后**不止顶替 1017**：它在 4 个原本属�
 | `config_33b.json` | 33B 原型配置（用于小规模验证） |
 | `config_4060_8g.json` | **RTX 4060 8GB 纯显存版**：7.77B 总参 / 0.89B 激活，4bit 约 4.37GB |
 | `config_hybrid_4060_16g.json` | **RTX 4060 8GB + 16GB 内存混合版**：14.77B 总参 / 1.15B 激活，4bit 约 8.31GB；双下限方案：显存 ≥6.789GB（4.8GB 权重 + 0.8GB 预留 + 2.0GB KV ≈ 7.60GB）+ AI 自身内存 ≥10.234GB（3.509GB 权重 + 6.725GB KV = 10.234GB，152,152 tokens 上下文分层 KV）（详见 `ported/PLAN_4060_8GB.md`） |
+| `config_gpt_oss_4060_8g.json` | **gpt-oss 机制示范配置**：24 层交替 SWA-128/全局 MLA、clamped SwiGLU、top-k softmax 路由 + router bias；7.55B 总参 / 0.67B 激活；不替换 4060 锁定配置 |
 | `config_ollama_4060.json` | **Ollama Qwen3-Next 混合结构版（全指标追平/超越；GPU q8_0 KV / RAM f16 混合；显存7.89GB不增、内存10.2340GB）**：`qwen3next`（21 层 Gated DeltaNet + 7 层 Gated Attention，MoE 269 专家 top-6），14.789B 总参 / 1.234B 激活 / 4bit 8.319GB / 上下文 170,929 tokens；显存预算 7.89GB：4.8GB 权重 + 0.70GB 预留 + 1.6396GB GPU KV（53,820 tokens）；RAM KV 117,109 tokens/6.7154GB，AI 内存 10.2340GB；152K 预填充约 1039 TFLOP；`OLLAMA_GPU_KV_CACHE_TYPE=q8_0`、常驻/前缀复用、禁用集显、基准与层分配调优（详见 `ported/OLLAMA_PORT.md`） |
 | `ollama_port.py` | Ollama 标准结构参数、KV、显存/内存预算与 GGUF metadata / Modelfile 生成 |
 | `deploy_ollama_windows.ps1` | 本地 Windows 一键设置 Ollama 环境并创建模型（需先准备标准 GGUF 权重）；含 `CUDA_MODULE_LOADING=LAZY`、预热、高优先级与物理核心绑定 |

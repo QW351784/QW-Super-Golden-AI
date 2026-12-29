@@ -1,0 +1,53 @@
+{
+  "round": "R27",
+  "name": "gpt_oss_mechanisms_and_ada_persistent_runtime",
+  "sources": [
+    {
+      "model": "OpenAI gpt-oss-120b / gpt-oss-20b",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "alternating local SWA-128 + global dense attention",
+        "clamped SwiGLU: gate clamp max 7, up clamp [-7,7], (up+1)*gate*sigmoid(1.702*gate)",
+        "routed experts top-k raw-logit softmax with optional learned router linear bias",
+        "per-head learned attention sink (already enabled as attention_sink)",
+        "MXFP4 MoE weight format: E2M1 4-bit codes + E8M0 block-32 scale (4.25 bit/weight)"
+      ],
+      "qw_landing": [
+        "modeling_fusion.py::gpt_oss_attn_types / gpt_oss_layer_windows",
+        "modeling_fusion.py::gpt_oss_clamped_swiglu_activation / Expert(gpt_oss_swiglu=True)",
+        "FusionConfig.gpt_oss_router_softmax / gpt_oss_router_bias",
+        "ported/adapters/mxfp4.py"
+      ]
+    },
+    {
+      "model": "OpenAI gpt-oss-safeguard-120b / 20b",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "bring-your-own-policy prompt with Instructions/Definitions/Violates/Safe/Examples",
+        "developer policy + user content role hierarchy; reasoning effort low/medium/high",
+        "structured verdict JSON + rationale + optional policy clause, auditable"
+      ],
+      "qw_landing": "ported/adapters/gpt_oss.py::build_policy_prompt / build_safeguard_messages / parse_safeguard_verdict / GptOssSafeguardClassifier"
+    },
+    {
+      "reference": "GPT-Ada public capability profile (2026-12-21, closed invitation preview)",
+      "note": "不复制闭源权重或内部实现；只按公开可见的 Persistent mode / 长程工程 / 自验证方向实现外层运行时参考",
+      "mechanisms": [
+        "persistent mode with durable task state, checkpoint and resume",
+        "plan -> execute -> verify -> reflect/replan loop",
+        "step/token budget, consecutive-failure fuse, verifiable acceptance, artifact/lesson log",
+        "optional integration with QW RecursiveContextManager, PersistentKernel, HyMemoryLite"
+      ],
+      "qw_landing": "ported/adapters/persistent.py::PersistentTaskState / PersistentStep / PersistentLongHorizonRuntime"
+    }
+  ],
+  "new_config": "config_gpt_oss_4060_8g.json",
+  "validation": {
+    "unit_tests": "python3 -m unittest discover -s ported/tests -q",
+    "count_params": [
+      "python3 count_params.py config.json",
+      "python3 count_params.py config_capability.json",
+      "python3 count_params.py config_gpt_oss_4060_8g.json"
+    ]
+  }
+}

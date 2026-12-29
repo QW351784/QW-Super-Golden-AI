@@ -62,8 +62,10 @@ def count(cfg: FusionConfig):
     parts["Dense MLP（每层）"] = dense
     # Kimi K3 Normalized LatentMoE：路由 latent 聚合后、up 投影前的 RMSNorm 权重
     latent_norm = cfg.moe_latent_size if getattr(cfg, "moe_latent_norm", False) else 0
+    router_bias = cfg.n_routed_experts if getattr(cfg, "gpt_oss_router_bias", False) else 0
     moe = (
         d * cfg.n_routed_experts
+        + router_bias
         + 2 * d * cfg.moe_latent_size
         + cfg.n_routed_experts * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
         + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
@@ -73,6 +75,7 @@ def count(cfg: FusionConfig):
     parts["Engram（每层）"] = cfg.engram_vocab_size * cfg.engram_n_heads * cfg.engram_head_dim + cfg.engram_n_heads * cfg.engram_head_dim * d
 
     n_mla = sum(1 for t in cfg.attn_types if t == "mla")
+    n_swa = sum(1 for t in cfg.attn_types if t == "swa")
     n_delta = sum(1 for t in cfg.attn_types if t == "delta")
     n_kda = sum(1 for t in cfg.attn_types if t == "kda")
     n_mamba = sum(1 for t in cfg.attn_types if t == "mamba")
@@ -80,7 +83,8 @@ def count(cfg: FusionConfig):
     n_dense = cfg.num_hidden_layers - n_moe
 
     total = parts["词嵌入(与lm_head/MTP共享)"] + parts["索引器（全局共享1个）"]
-    total += mla * n_mla + delta * n_delta + kda * n_kda + mamba * n_mamba
+    # swa 层与 mla 层都实例化 MLAttention（只是不建 indexer / 不同窗口），参数同口径计入
+    total += mla * (n_mla + n_swa) + delta * n_delta + kda * n_kda + mamba * n_mamba
     total += dense * n_dense + moe * n_moe
     total += parts["Engram（每层）"] * len(cfg.engram_layer_ids)
 
@@ -132,9 +136,10 @@ def count(cfg: FusionConfig):
     parts["MTP（2层）"] = mtp
 
     active = parts["索引器（全局共享1个）"]
-    active += mla * n_mla + delta * n_delta + kda * n_kda + mamba * n_mamba
+    active += mla * (n_mla + n_swa) + delta * n_delta + kda * n_kda + mamba * n_mamba
     per_moe_active = (
         d * cfg.n_routed_experts
+        + router_bias
         + 2 * d * cfg.moe_latent_size
         + cfg.num_experts_per_tok * cfg.moe_latent_size * cfg.moe_intermediate_size * 3
         + d * cfg.moe_intermediate_size * max(cfg.n_shared_experts, 1) * 3
@@ -149,7 +154,8 @@ if __name__ == "__main__":
     cfg = FusionConfig.from_json(sys.argv[1] if len(sys.argv) > 1 else "config.json")
     total, active, active_all, parts, stats = count(cfg)
     n_kda = sum(1 for t in cfg.attn_types if t == "kda")
-    print(f"层构成：MLA {stats[0]} / DeltaNet {stats[1]} / KDA {n_kda} / Mamba-2 {stats[2]} / MoE {stats[3]} / Dense {stats[4]}")
+    n_swa = sum(1 for t in cfg.attn_types if t == "swa")
+    print(f"层构成：MLA {stats[0]} / SWA {n_swa} / DeltaNet {stats[1]} / KDA {n_kda} / Mamba-2 {stats[2]} / MoE {stats[3]} / Dense {stats[4]}")
     print(f"总参数：{total/1e9:.2f}B")
     print(f"每 token 激活（纯文本）：{active/1e9:.2f}B")
     print(f"每 token 激活（含视觉/音频/MTP）：{active_all/1e9:.2f}B")

@@ -41,6 +41,28 @@ from .speculative import (
     dflash2_verify_budget,
 )
 from .self_evolve import CapabilityMatrix, DynamicTaskBank, ExperimentTree
+from .gpt_oss import (
+    DEFAULT_VERDICT_SCHEMA,
+    SAFEGUARD_REASONING_EFFORTS,
+    GptOssSafeguardClassifier,
+    SafeguardAuditRecord,
+    build_policy_prompt,
+    build_safeguard_messages,
+    parse_safeguard_verdict,
+)
+from .persistent import (
+    PersistentLongHorizonRuntime,
+    PersistentStep,
+    PersistentTaskState,
+    normalize_persistent_thinking_level,
+)
+from .mxfp4 import (
+    E2M1_MAGNITUDES,
+    mxfp4_dequantize,
+    mxfp4_quantize,
+    mxfp4_roundtrip,
+    mxfp4_storage_bytes,
+)
 
 __all__ = [
     "WSDScheduler",
@@ -94,4 +116,20 @@ __all__ = [
     "CapabilityMatrix",
     "DynamicTaskBank",
     "ExperimentTree",
+    "DEFAULT_VERDICT_SCHEMA",
+    "SAFEGUARD_REASONING_EFFORTS",
+    "GptOssSafeguardClassifier",
+    "SafeguardAuditRecord",
+    "build_policy_prompt",
+    "build_safeguard_messages",
+    "parse_safeguard_verdict",
+    "PersistentLongHorizonRuntime",
+    "PersistentStep",
+    "PersistentTaskState",
+    "normalize_persistent_thinking_level",
+    "E2M1_MAGNITUDES",
+    "mxfp4_dequantize",
+    "mxfp4_quantize",
+    "mxfp4_roundtrip",
+    "mxfp4_storage_bytes",
 ]

@@ -27,6 +27,9 @@
 | Mamba-2 混合层 | Nemotron-3.5 | OpenMDW 1.1 | `modeling_fusion.py` |
 | 数据清洗与蒸馏配方 | Gemma-4 | Gemma Terms of Use | `ported/recipes/`、`ported/adapters/losses.py` |
 | 全流程可复现规范 | OLMo-3.1 | Apache-2.0 | `ported/adapters/trainer.py`、`ported/recipes/` |
+| 交替 SWA-128/全注意力、clamped SwiGLU（`(up+1)·gate·σ(1.702·gate)`）、top-k 原始 logits softmax 路由 + 可学习 router bias、MXFP4（E2M1 + block-32 E8M0） | OpenAI gpt-oss-120b/20b | Apache-2.0 | `modeling_fusion.py`（`gpt_oss_attn_types`/`gpt_oss_layer_windows`/`gpt_oss_clamped_swiglu_activation`、`FusionConfig.gpt_oss_swiglu`/`gpt_oss_router_softmax`/`gpt_oss_router_bias`）、`ported/adapters/mxfp4.py`、`config_gpt_oss_4060_8g.json` |
+| 政策即输入结构化裁决、developer/user 角色隔离、low/medium/high 推理力度、裁决审计 | OpenAI gpt-oss-safeguard-120b/20b | Apache-2.0 | `ported/adapters/gpt_oss.py`（`build_policy_prompt`/`build_safeguard_messages`/`parse_safeguard_verdict`/`GptOssSafeguardClassifier`） |
+| Persistent mode 外层能力：持久任务状态、checkpoint/resume、验证闭环与失败反思/重规划 | GPT-Ada 公开能力特征参考（闭源，2026-12-21）；非权重/内部实现复制 | 公开能力方向参考 | `ported/adapters/persistent.py`（`PersistentTaskState`/`PersistentStep`/`PersistentLongHorizonRuntime`） |
 
 ## 2026-12-16 复筛：1214 接管了哪些“最强项”
 
@@ -94,7 +97,7 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 | GroupClip 词嵌入与主干解耦梯度裁剪 | arXiv:2611.04449《Near-Zero Token Embeddings Silently Stall Training in Gated Sequence Models》 | 论文方法参考 | `ported/adapters/optim.py::group_clip_grad_norm_`、`Trainer`/`Distiller`/`--group-clip` |
 | QSA 4-token 块索引官方细节对照 | Qwen4-35B-A3B（Apache-2.0） | Apache-2.0 | `modeling_fusion.py::DSIndexer._qsa_block_select` 无 mask 快速路径 |
 
-仅记录未并入：Zen 7（Apache-2.0，Loop-LoRA/PLE overlay）、Theta 3B（MIT，权重空间编解码）、Molmo 3（Apache-2.0，3D pointing）、Tucano 3（Apache-2.0，葡萄牙语配方）、gpt-oss-safeguard（Apache-2.0，安全分类）。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)。
+仅记录未并入：Zen 7（Apache-2.0，Loop-LoRA/PLE overlay）、Theta 3B（MIT，权重空间编解码）、Molmo 3（Apache-2.0，3D pointing）、Tucano 3（Apache-2.0，葡萄牙语配方）。gpt-oss-safeguard（Apache-2.0，安全分类）已于 R27 以适配器并入。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R2.md)。
 
 
 ## 2026-12-26 R3 追加：Muse Glimmer 1.5 / Amazon Ergo / Mistral 5 / Nanbeige / Sage-Evolve
@@ -111,3 +114,14 @@ DeepSeek-V4.1-Flash-1214 升级后，在下面 4 个原本记在别家头上的�
 | 黑盒动态观测、能力矩阵、动态题库、实验树 | Sage-Evolve-35B（上海 AI Lab） | MIT | `ported/adapters/self_evolve.py` |
 
 仅记录未并入：Nemotron-Labs Cascade-3（OpenMDW-1.1，仅配方）、ZAYA1.5-8B-Diffusion（Apache-2.0）、OpenEuroLLM Prelude 9B（Apache-2.0）、Bienenelfe-Mini（Apache-2.0）、Nemotron 3.5 Decision 8B（OpenMDW-1.1）、EmbeddingGemma for Biomedicine（HAI-DEF）、Ling-3.2-Flash（MIT，与 3.3 同族）。详见 [`ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md`](ported/RESCREEN_MORE_OPEN_MODELS_2026-12-26_R3.md)。
+
+## 2026-12-29 R27 追加：gpt-oss / gpt-oss-safeguard + Ada 式持久运行时
+
+| 机制 | 来源 | 上游许可 | 本仓库落点 |
+|---|---|---|---|
+| 交替 SWA-128/全局注意力、clamped SwiGLU、top-k softmax 路由 + router bias | gpt-oss-120b/20b（OpenAI，2025-08-05） | Apache-2.0 | `modeling_fusion.py`（`gpt_oss_attn_types`、`gpt_oss_layer_windows`、`gpt_oss_clamped_swiglu_activation`、`Expert(gpt_oss_swiglu=...)`、`MoE(gpt_oss_router_softmax/bias)`） |
+| MXFP4 权重压缩（E2M1 4bit + block-32 E8M0 scale，4.25 bit/权重） | gpt-oss MoE 权重量化 | Apache-2.0（机制参考） | `ported/adapters/mxfp4.py`（`mxfp4_quantize/dequantize/roundtrip/storage_bytes`） |
+| 政策即输入、低/中/高三档推理力度、结构化裁决与理由、审计轨迹 | gpt-oss-safeguard-120b/20b | Apache-2.0 | `ported/adapters/gpt_oss.py`（`GptOssSafeguardClassifier`） |
+| 持久模式任务状态、checkpoint/resume、验证闭环、失败反思/重规划、预算熔断 | GPT-Ada 公开能力特征参考（闭源，非权重/内部实现复制） | 公开方向参考 | `ported/adapters/persistent.py`（`PersistentLongHorizonRuntime`） |
+
+示范配置：`config_gpt_oss_4060_8g.json`。详见 [`ported/recipes/gpt_oss_ada_merge.json`](ported/recipes/gpt_oss_ada_merge.json)。

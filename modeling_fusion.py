@@ -137,6 +137,34 @@ def ergo_layer_windows(n: int = 64, swa_window: int = 512,
     return [0 if (i + 1) % period == 0 else int(swa_window) for i in range(n)]
 
 
+def gpt_oss_attn_types(n: int, local_layers: int = 1, global_layers: int = 1) -> List[str]:
+    """OpenAI gpt-oss 式交替带状 SWA（128）+ 完全注意力层。
+
+    gpt-oss-120b/20b：36/24 层，注意力在带宽 128 的带状窗口与全密集模式之间交替，
+    每 2 层 = 1 个局部 SWA + 1 个全局 MLA；padding 的全局层用 MLA 承载。
+    """
+    period = int(local_layers) + int(global_layers)
+    if period <= 0:
+        raise ValueError("local_layers + global_layers must be > 0")
+    out: List[str] = []
+    for i in range(int(n)):
+        if i % period < int(local_layers):
+            out.append("swa")
+        else:
+            out.append("mla")
+    return out
+
+
+def gpt_oss_layer_windows(n: int, swa_window: int = 128,
+                          local_layers: int = 1, global_layers: int = 1) -> List[int]:
+    """gpt-oss 逐层窗口：局部层 128，全局层 0（不截断）。"""
+    period = int(local_layers) + int(global_layers)
+    if period <= 0:
+        raise ValueError("local_layers + global_layers must be > 0")
+    return [int(swa_window) if (i % period) < int(local_layers) else 0
+            for i in range(int(n))]
+
+
 def mistral5_attn_types(num_blocks: int = 40, sparse_blocks: int = 8) -> List[str]:
     """Mistral 5 Nano/Flash 的混合块配比：GDP 线性注意力块 + 稀疏 softmax 块。
 
@@ -242,6 +270,13 @@ class FusionConfig:
     situ_glu: bool = False
     situ_beta_gate: float = 4.0
     situ_beta_up: float = 25.0
+    # OpenAI gpt-oss 机制：clamped SwiGLU（gate 上界 7、up 双向 ±7、(up+1)*gate*sigmoid(1.702*gate)）
+    gpt_oss_swiglu: bool = False
+    gpt_oss_swiglu_alpha: float = 1.702
+    gpt_oss_swiglu_limit: float = 7.0
+    # OpenAI gpt-oss 机制：MoE 路由对选中的 top-k 原始 logits 做 softmax（线性层可带可学习 bias）
+    gpt_oss_router_softmax: bool = False
+    gpt_oss_router_bias: bool = False
     # Kimi K3 Normalized LatentMoE：路由专家聚合后的 latent 先 RMSNorm 再上投影
     moe_latent_norm: bool = False
     # Kimi K3 Quantile Balancing：用余量分位数直接解出下一轮路由 bias（bias 只影响 top-k 选择）
@@ -389,6 +424,12 @@ class FusionConfig:
             raise ValueError("situ_beta_gate and situ_beta_up must be > 0")
         if self.situ_glu and self.moe_relu2:
             raise ValueError("situ_glu and moe_relu2 are mutually exclusive")
+        if self.gpt_oss_swiglu and (self.situ_glu or self.moe_relu2):
+            raise ValueError("gpt_oss_swiglu is mutually exclusive with situ_glu and moe_relu2")
+        if self.gpt_oss_swiglu_alpha <= 0 or self.gpt_oss_swiglu_limit <= 0:
+            raise ValueError("gpt_oss_swiglu_alpha and gpt_oss_swiglu_limit must be > 0")
+        if self.gpt_oss_router_softmax and self.moe_quantile_balancing:
+            raise ValueError("gpt_oss_router_softmax and moe_quantile_balancing are mutually exclusive")
         if self.qsa_block_topk > 0 and self.qsa_block_size < 2:
             raise ValueError("qsa_block_size must be >= 2 when qsa_block_topk > 0")
         if (self.index_candidate_block_size > 0) != (self.index_candidate_topk_blocks > 0):
@@ -2421,6 +2462,22 @@ def situ_glu_activation(gate: torch.Tensor, up: torch.Tensor,
     return y.to(dtype)
 
 
+def gpt_oss_clamped_swiglu_activation(gate: torch.Tensor, up: torch.Tensor,
+                                      alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
+    """OpenAI gpt-oss 的 clamped SwiGLU（含 up+1 残差式偏置）。
+
+    参考公开实现：gate = clamp(gate, max=7), up = clamp(up, [-7, 7]),
+    glu = gate * sigmoid(gate * 1.702), output = (up + 1) * glu。
+    不增加参数；默认关闭，保持现有 SwiGLU/SiTU-GLU/ReLU² 路径逐位不变。
+    """
+    if alpha <= 0 or limit <= 0:
+        raise ValueError("gpt-oss swiglu alpha and limit must be > 0")
+    gate_c = gate.clamp(max=float(limit))
+    up_c = up.clamp(min=-float(limit), max=float(limit))
+    glu = gate_c * torch.sigmoid(gate_c * float(alpha))
+    return (up_c + 1.0) * glu
+
+
 class Expert(nn.Module):
     # 共享/稠密专家的输入是 [B,T,d]：长上下文推理按 token 维分块，避免 [B,T,inter]
     # 门控/中间激活整段展开；路由专家输入是 [tokens,d]（已是局部小组）保持原路径。
@@ -2428,22 +2485,34 @@ class Expert(nn.Module):
 
     def __init__(self, dim: int, inter: int, gate_floor: float = 0.0,
                  non_gated_relu2: bool = False, situ_glu: bool = False,
-                 situ_beta_gate: float = 4.0, situ_beta_up: float = 25.0):
+                 situ_beta_gate: float = 4.0, situ_beta_up: float = 25.0,
+                 gpt_oss_swiglu: bool = False, gpt_oss_swiglu_alpha: float = 1.702,
+                 gpt_oss_swiglu_limit: float = 7.0):
         super().__init__()
         self.w1 = nn.Linear(dim, inter, bias=False)
         self.w2 = nn.Linear(inter, dim, bias=False)
         self.non_gated_relu2 = bool(non_gated_relu2)
         self.situ_glu = bool(situ_glu)
+        self.gpt_oss_swiglu = bool(gpt_oss_swiglu)
         if self.situ_glu and self.non_gated_relu2:
             raise ValueError("situ_glu and non_gated_relu2 are mutually exclusive")
+        if self.gpt_oss_swiglu and (self.situ_glu or self.non_gated_relu2):
+            raise ValueError("gpt_oss_swiglu is mutually exclusive with situ_glu and non_gated_relu2")
         self.situ_beta_gate = float(situ_beta_gate)
         self.situ_beta_up = float(situ_beta_up)
+        self.gpt_oss_swiglu_alpha = float(gpt_oss_swiglu_alpha)
+        self.gpt_oss_swiglu_limit = float(gpt_oss_swiglu_limit)
         if not self.non_gated_relu2:
             self.w3 = nn.Linear(dim, inter, bias=False)
         self.gate_floor = float(gate_floor)
 
     def _situ(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return situ_glu_activation(gate, up, self.situ_beta_gate, self.situ_beta_up)
+
+    def _gpt_oss_glu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return gpt_oss_clamped_swiglu_activation(
+            gate, up, self.gpt_oss_swiglu_alpha, self.gpt_oss_swiglu_limit
+        )
 
     def _forward_inference(self, x):
         # 推理：激活/平方/乘门控全部原地写回同一份专家中间张量，并在 w2 前释放 w3x，
@@ -2455,10 +2524,10 @@ class Expert(nn.Module):
             h.pow_(2)
             return self.w2(h)
         gate = self.w1(x)
-        if self.situ_glu:
+        if self.situ_glu or self.gpt_oss_swiglu:
             up = self.w3(x)
             del x
-            h = self._situ(gate, up)
+            h = self._situ(gate, up) if self.situ_glu else self._gpt_oss_glu(gate, up)
             del gate, up
             return self.w2(h)
         F.silu(gate, inplace=True)
@@ -2479,9 +2548,9 @@ class Expert(nn.Module):
             torch.matmul(h, self.w2.weight.t(), out=out)
             return
         gate = self.w1(x)
-        if self.situ_glu:
+        if self.situ_glu or self.gpt_oss_swiglu:
             up = self.w3(x)
-            h = self._situ(gate, up)
+            h = self._situ(gate, up) if self.situ_glu else self._gpt_oss_glu(gate, up)
             del gate, up
             torch.matmul(h, self.w2.weight.t(), out=out)
             return
@@ -2526,6 +2595,8 @@ class Expert(nn.Module):
                 return self.w2(F.relu(self.w1(x)).pow(2))
             if self.situ_glu:
                 return self.w2(self._situ(self.w1(x), self.w3(x)))
+            if self.gpt_oss_swiglu:
+                return self.w2(self._gpt_oss_glu(self.w1(x), self.w3(x)))
             # GateFloor：SiLU(z)+δ，防近零嵌入在门控混合模型里放大梯度；
             # δ=0（默认/未启用）时跳过标量加法，少一次中间张量遍历与分配。
             gate = F.silu(self.w1(x))
@@ -2551,7 +2622,8 @@ class MoE(nn.Module):
         super().__init__()
         self.n = cfg.n_routed_experts
         self.k = cfg.num_experts_per_tok
-        self.router = nn.Linear(cfg.hidden_size, self.n, bias=False)
+        self.gpt_oss_router_softmax = bool(cfg.gpt_oss_router_softmax)
+        self.router = nn.Linear(cfg.hidden_size, self.n, bias=bool(cfg.gpt_oss_router_bias))
         self.register_buffer("router_bias", torch.zeros(self.n))
         self.down = nn.Linear(cfg.hidden_size, cfg.moe_latent_size, bias=False)
         self.expert_norm = bool(cfg.moe_expert_norm)
@@ -2569,6 +2641,9 @@ class MoE(nn.Module):
             gate_floor=cfg.gate_floor, non_gated_relu2=cfg.moe_relu2,
             situ_glu=cfg.situ_glu, situ_beta_gate=cfg.situ_beta_gate,
             situ_beta_up=cfg.situ_beta_up,
+            gpt_oss_swiglu=cfg.gpt_oss_swiglu,
+            gpt_oss_swiglu_alpha=cfg.gpt_oss_swiglu_alpha,
+            gpt_oss_swiglu_limit=cfg.gpt_oss_swiglu_limit,
         )
         self.experts = nn.ModuleList(
             [Expert(cfg.moe_latent_size, cfg.moe_intermediate_size, **expert_kwargs)
@@ -2603,20 +2678,28 @@ class MoE(nn.Module):
             length = end - start
             r_c = flat[start:end]
             n_c = norm(r_c)
-            raw = self.router(n_c)
-            raw.sigmoid_()
-            if self.quantile_balancing:
-                selection = raw + self.router_bias
+            if self.gpt_oss_router_softmax:
+                logits = self.router(n_c)
+                selection = logits + self.router_bias
                 idx_c = selection.topk(k, dim=-1).indices
                 del selection
-                w_c = raw.gather(-1, idx_c)
-                del raw
-                w_c.div_(w_c.sum(-1, keepdim=True).clamp_min(1e-9))
+                w_c = F.softmax(logits.gather(-1, idx_c), dim=-1)
+                del logits
             else:
-                raw.add_(self.router_bias)
-                w_c, idx_c = raw.topk(k, dim=-1)
-                del raw
-                w_c.div_(w_c.sum(-1, keepdim=True))
+                raw = self.router(n_c)
+                raw.sigmoid_()
+                if self.quantile_balancing:
+                    selection = raw + self.router_bias
+                    idx_c = selection.topk(k, dim=-1).indices
+                    del selection
+                    w_c = raw.gather(-1, idx_c)
+                    del raw
+                    w_c.div_(w_c.sum(-1, keepdim=True).clamp_min(1e-9))
+                else:
+                    raw.add_(self.router_bias)
+                    w_c, idx_c = raw.topk(k, dim=-1)
+                    del raw
+                    w_c.div_(w_c.sum(-1, keepdim=True))
             z_c = torch.matmul(n_c, self.down.weight.t())
             routed_c = self._dispatch_grouped(
                 z_c, idx_c.reshape(-1), w_c.reshape(-1), length
@@ -2663,7 +2746,15 @@ class MoE(nn.Module):
 
     def forward(self, x, **kwargs):
         b, t, d = x.shape
-        if self.quantile_balancing:
+        if self.gpt_oss_router_softmax:
+            # gpt-oss：top-k 原始 logits 做 softmax；router_bias 只影响选择，不进入权重。
+            logits = self.router(x)
+            selection = logits + self.router_bias
+            idx = selection.topk(self.k, dim=-1).indices
+            del selection
+            w = F.softmax(logits.gather(-1, idx), dim=-1)
+            del logits
+        elif self.quantile_balancing:
             # 原始 sigmoid 分数用于专家权重；带 bias 的分数只参与 top-k 选择。
             raw = self.router(x)
             if torch.is_grad_enabled():
@@ -2896,7 +2987,10 @@ class FusionBlock(nn.Module):
         self.moe = (MoE(cfg) if cfg.moe_layers[layer_idx]
                     else Expert(cfg.hidden_size, cfg.intermediate_size, cfg.gate_floor,
                                 situ_glu=cfg.situ_glu, situ_beta_gate=cfg.situ_beta_gate,
-                                situ_beta_up=cfg.situ_beta_up))
+                                situ_beta_up=cfg.situ_beta_up,
+                                gpt_oss_swiglu=cfg.gpt_oss_swiglu,
+                                gpt_oss_swiglu_alpha=cfg.gpt_oss_swiglu_alpha,
+                                gpt_oss_swiglu_limit=cfg.gpt_oss_swiglu_limit))
         self.engram = Engram(cfg) if layer_idx in cfg.engram_layer_ids else None
         self.ple = PerLayerEmbedding(cfg) if layer_idx in cfg.ple_layers and cfg.ple_vocab_size > 0 else None
 

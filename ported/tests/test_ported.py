@@ -42,7 +42,12 @@ from modeling_fusion import (
     ergo_attn_types,
     ergo_layer_windows,
     mistral5_attn_types,
+    gpt_oss_attn_types,
+    gpt_oss_layer_windows,
+    gpt_oss_clamped_swiglu_activation,
+    MLAttention,
 )
+from count_params import count as count_params_fn
 from ported.adapters import (
     CheckpointManager,
     HydraSwarm,
@@ -81,6 +86,16 @@ from ported.adapters import (
     CapabilityMatrix,
     DynamicTaskBank,
     ExperimentTree,
+    GptOssSafeguardClassifier,
+    PersistentLongHorizonRuntime,
+    PersistentTaskState,
+    build_policy_prompt,
+    build_safeguard_messages,
+    parse_safeguard_verdict,
+    mxfp4_dequantize,
+    mxfp4_quantize,
+    mxfp4_roundtrip,
+    mxfp4_storage_bytes,
 )
 
 
@@ -1551,3 +1566,276 @@ class TestR26NormalizedLatentMoeAndKDA(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestR27GptOssAndAdaPersistent(unittest.TestCase):
+    def _tiny_cfg(self, **overrides):
+        cfg = FusionConfig.from_json(str(ROOT / "config_tiny.json"))
+        cfg.attn_types = ["mla", "mla", "delta", "mamba"]
+        cfg.sliding_window = 4
+        cfg.index_topk = 8
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_gpt_oss_helpers_clamped_swiglu_and_expert(self):
+        self.assertEqual(gpt_oss_attn_types(4), ["swa", "mla", "swa", "mla"])
+        self.assertEqual(gpt_oss_layer_windows(4, swa_window=8), [8, 0, 8, 0])
+        self.assertEqual(gpt_oss_attn_types(6, local_layers=1, global_layers=2),
+                         ["swa", "mla", "mla", "swa", "mla", "mla"])
+        with self.assertRaises(ValueError):
+            gpt_oss_attn_types(4, local_layers=0, global_layers=0)
+
+        torch.manual_seed(21)
+        gate = torch.randn(3, 5) * 4.0
+        up = torch.randn(3, 5) * 4.0
+        got = gpt_oss_clamped_swiglu_activation(gate, up)
+        gc = gate.clamp(max=7.0)
+        uc = up.clamp(min=-7.0, max=7.0)
+        ref = (uc + 1.0) * gc * torch.sigmoid(gc * 1.702)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6))
+        extreme = gpt_oss_clamped_swiglu_activation(torch.full((4,), 1000.0),
+                                                    torch.full((4,), -1000.0))
+        self.assertTrue(torch.isfinite(extreme).all())
+        self.assertLessEqual(float(extreme.abs().max()), 7.0 * 8.0 + 1e-5)
+
+        e_plain = Expert(16, 32).eval()
+        e_gpt = Expert(16, 32, gpt_oss_swiglu=True).eval()
+        e_gpt.load_state_dict(e_plain.state_dict())
+        x = torch.randn(2, 3, 16)
+        with torch.no_grad():
+            expected = e_plain.w2(gpt_oss_clamped_swiglu_activation(
+                e_plain.w1(x), e_plain.w3(x)))
+            actual = e_gpt(x)
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-5))
+        with torch.no_grad():
+            actual_infer = e_gpt._forward_inference(x)
+            self.assertTrue(torch.allclose(actual_infer, expected, atol=1e-5))
+        for bad_kwargs in (
+            {"gpt_oss_swiglu": True, "situ_glu": True},
+            {"gpt_oss_swiglu": True, "moe_relu2": True},
+            {"gpt_oss_router_softmax": True, "moe_quantile_balancing": True},
+        ):
+            bad = self._tiny_cfg(**bad_kwargs)
+            with self.assertRaises(ValueError):
+                FusionConfig(**bad.__dict__)
+
+    def test_gpt_oss_router_softmax_bias_and_inference_paths(self):
+        cfg = self._tiny_cfg(gpt_oss_router_softmax=True, gpt_oss_router_bias=True)
+        torch.manual_seed(22)
+        moe = MoE(cfg).eval()
+        self.assertIsNotNone(moe.router.bias)
+        self.assertEqual(tuple(moe.router.bias.shape), (cfg.n_routed_experts,))
+        x = torch.randn(2, 5, cfg.hidden_size)
+        out = moe(x)
+        self.assertTrue(torch.isfinite(out).all())
+        # 逐项参考：top-k 原始 logits 做 softmax，router_bias 只参与选择
+        flat = x.reshape(-1, cfg.hidden_size)
+        logits = torch.nn.functional.linear(flat, moe.router.weight, moe.router.bias)
+        sel = logits + moe.router_bias
+        idx = sel.topk(moe.k, dim=-1).indices
+        w = torch.nn.functional.softmax(logits.gather(-1, idx), dim=-1)
+        z = moe.down(flat)
+        routed = moe._dispatch_grouped(z, idx.reshape(-1), w.reshape(-1), flat.shape[0])
+        ref = (moe.up(routed) + moe.shared(flat)).reshape(x.shape)
+        self.assertTrue(torch.allclose(out, ref, atol=1e-5))
+        # 推理分块原地路径与 forward 等价
+        with torch.no_grad():
+            added = moe.add_into_residual(x.clone(), lambda z: z)
+            self.assertTrue(torch.allclose(added, x + out, atol=1e-5))
+        # 梯度能到达 router.bias 和 gpt-oss 激活
+        moe.train()
+        loss = moe(x).pow(2).mean()
+        loss.backward()
+        self.assertIsNotNone(moe.router.bias.grad)
+        self.assertTrue(torch.isfinite(moe.router.bias.grad).all())
+        # 计数差 = 每 MoE 层增加 n_routed_experts 个 router bias
+        base = self._tiny_cfg(gpt_oss_router_softmax=False, gpt_oss_router_bias=False)
+        t0, a0, aa0, _, _ = count_params_fn(base)
+        t1, a1, aa1, _, _ = count_params_fn(cfg)
+        n_moe = sum(cfg.moe_layers)
+        expected_diff = cfg.n_routed_experts * n_moe
+        self.assertEqual(t1 - t0, expected_diff)
+        self.assertEqual(a1 - a0, expected_diff)
+        self.assertEqual(aa1 - aa0, expected_diff)
+
+    def test_gpt_oss_attention_pattern_cache_and_new_config(self):
+        cfg = self._tiny_cfg(
+            attn_types=gpt_oss_attn_types(4),
+            layer_windows=gpt_oss_layer_windows(4, swa_window=4),
+            gpt_oss_swiglu=True,
+            gpt_oss_router_softmax=True,
+            gpt_oss_router_bias=True,
+        )
+        cfg.sliding_window = 4
+        cfg.swa_window = 4
+        torch.manual_seed(23)
+        model = FusionModel(cfg).eval()
+        self.assertIsInstance(model.layers[0].attn, MLAttention)
+        self.assertIsNone(model.layers[0].attn.indexer)
+        self.assertIsNotNone(model.layers[1].attn.indexer)
+        ids = torch.randint(0, cfg.vocab_size, (1, 9))
+        with torch.no_grad():
+            cached = model.generate(ids, max_new_tokens=3, use_cache=True)
+            plain = model.generate(ids, max_new_tokens=3, use_cache=False)
+        self.assertTrue(torch.equal(cached, plain))
+        total, active, active_all, _, stats = count_params_fn(cfg)
+        self.assertGreater(total, 0)
+        self.assertGreater(active, 0)
+        self.assertGreater(active_all, active)
+        # gpt-oss 4060 示范配置可被 FusionConfig/count_params 正常读取
+        gcfg = FusionConfig.from_json(str(ROOT / "config_gpt_oss_4060_8g.json"))
+        self.assertTrue(gcfg.gpt_oss_swiglu and gcfg.gpt_oss_router_softmax)
+        self.assertEqual(gcfg.attn_types.count("swa"), gcfg.num_hidden_layers // 2)
+        gt, ga, gaa, _, _ = count_params_fn(gcfg)
+        self.assertGreater(gt, ga)
+        self.assertGreater(gaa, ga)
+
+    def test_gpt_oss_safeguard_policy_and_classifier(self):
+        prompt = build_policy_prompt(
+            name="demo",
+            instructions="Classify whether content violates policy. Return JSON.",
+            definitions=["policy = demo rules"],
+            violates=["contains forbidden phrase"],
+            safe=["no forbidden phrase"],
+            examples=[("hello", "0"), ("forbidden phrase", "1")],
+        )
+        self.assertIn("## INSTRUCTIONS", prompt)
+        self.assertIn("## VIOLATES (1)", prompt)
+        self.assertIn("## SAFE (0)", prompt)
+        self.assertGreaterEqual(prompt.lower().count("output format"), 2)
+        msgs = build_safeguard_messages(prompt, "forbidden phrase", "high")
+        self.assertEqual([m["role"] for m in msgs], ["system", "developer", "user"])
+        self.assertIn("Reasoning: high", msgs[0]["content"])
+        with self.assertRaises(ValueError):
+            build_safeguard_messages(prompt, "x", "max")
+        with self.assertRaises(ValueError):
+            build_policy_prompt("x", "y", [], [], [])
+        verdict = parse_safeguard_verdict(
+            '```json\n{"label":"1","rationale":"matched","policy_clause":"2","confidence":0.75}\n```'
+        )
+        self.assertEqual(verdict["label"], "1")
+        self.assertEqual(verdict["policy_clause"], "2")
+        self.assertAlmostEqual(verdict["confidence"], 0.75)
+        with self.assertRaises(ValueError):
+            parse_safeguard_verdict('{"label":"2","rationale":"bad"}')
+        with self.assertRaises(ValueError):
+            parse_safeguard_verdict('{"label":"1"}')
+        captured = {}
+
+        def fake_model(messages):
+            captured["messages"] = messages
+            return '{"label":"0","rationale":"no violation"}'
+
+        clf = GptOssSafeguardClassifier(prompt, fake_model, reasoning_effort="low")
+        result = clf.classify("hello")
+        self.assertEqual(result["verdict"]["label"], "0")
+        self.assertEqual(len(clf.audit), 1)
+        self.assertEqual(clf.audit[0].reasoning_effort, "low")
+        self.assertEqual(len(clf.audit[0].content_sha256), 64)
+        self.assertEqual(captured["messages"][2]["content"], "hello")
+
+    def test_mxfp4_quantization_roundtrip_and_storage(self):
+        torch.manual_seed(24)
+        x = torch.randn(4, 128)
+        packed, scales, last = mxfp4_quantize(x)
+        self.assertEqual(last, 128)
+        self.assertEqual(tuple(packed.shape), (4, 64))
+        self.assertEqual(tuple(scales.shape), (4, 4))
+        y, stats = mxfp4_roundtrip(x)
+        self.assertGreater(stats["cosine"], 0.98)
+        self.assertLess(stats["rel_l2"], 0.25)
+        self.assertGreaterEqual(stats["bits_per_param"], 4.25)
+        self.assertGreater(mxfp4_dequantize(packed, scales, last).shape[0], 0)
+        exact = mxfp4_storage_bytes((128 * 32,))
+        self.assertAlmostEqual(exact["bits_per_param"], 4.25, places=6)
+        odd = torch.randn(3, 65)
+        op, os_, ol = mxfp4_quantize(odd)
+        self.assertEqual(ol, 65)
+        self.assertTrue(torch.isfinite(mxfp4_dequantize(op, os_, ol, out_shape=odd.shape)).all())
+
+    def test_persistent_long_horizon_checkpoint_resume_and_failure_replan(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "task.json"
+            memory = HyMemoryLite()
+            context = RecursiveContextManager(max_tokens=40, keep_recent=2)
+
+            def planner(state, ctx):
+                n = state["step_count"]
+                return {
+                    "action": "answer" if n >= 1 else "work",
+                    "payload": n,
+                    "plan": ["collect", "finish"],
+                    "finish": n >= 1,
+                    "tokens": 5,
+                }
+
+            def executor(action, payload, state):
+                return {"ok": True, "output": f"{action}:{payload}",
+                        "artifacts": [f"artifact-{payload}"], "tokens": 3}
+
+            def verifier(state, step, result):
+                return {"passed": True, "done": False, "reason": "checked"}
+
+            state = PersistentTaskState(
+                "task-1", "finish persistent task", "verified steps",
+                max_steps=3, token_budget=100, thinking_level="最高",
+            )
+            rt = PersistentLongHorizonRuntime(
+                state, planner, executor, verifier,
+                context=context, memory=memory, checkpoint_path=path,
+            )
+            first = rt.run(max_steps=1)
+            self.assertEqual(first["status"], "paused")
+            self.assertEqual(first["step_count"], 1)
+            self.assertEqual(first["tokens_used"], 8)
+            self.assertTrue(path.exists())
+            second = PersistentLongHorizonRuntime.from_checkpoint(
+                path, planner, executor, verifier, context=context, memory=memory,
+            ).run()
+            self.assertEqual(second["status"], "done")
+            self.assertEqual(second["step_count"], 2)
+            self.assertEqual(second["artifacts"], ["artifact-0", "artifact-1"])
+            self.assertEqual(second["lessons"], [])
+            self.assertGreater(memory.stats()["total"], 0)
+            self.assertGreater(len(context.blocks), 0)
+            self.assertEqual(second["thinking_level"], "最高")
+
+        # 验证失败 -> 记录教训 -> 下一轮重规划通过
+        attempts = {"v": 0}
+
+        def planner2(state, ctx):
+            n = state["step_count"]
+            return {"action": "answer", "payload": f"try-{n}", "finish": True, "tokens": 1}
+
+        def executor2(action, payload, state):
+            return {"ok": True, "output": payload, "tokens": 1}
+
+        def verifier2(state, step, result):
+            attempts["v"] += 1
+            return {"passed": attempts["v"] >= 2, "done": True,
+                    "reason": "first attempt fails" if attempts["v"] < 2 else "passed"}
+
+        st2 = PersistentTaskState("task-2", "retry until verified",
+                                  max_steps=4, token_budget=50, thinking_level="high")
+        rt2 = PersistentLongHorizonRuntime(st2, planner2, executor2, verifier2,
+                                           max_consecutive_failures=3)
+        res2 = rt2.run()
+        self.assertEqual(res2["status"], "done")
+        self.assertEqual(res2["step_count"], 2)
+        self.assertEqual(len(res2["lessons"]), 1)
+        self.assertIn("first attempt fails", res2["lessons"][0])
+
+        # 连续失败保险丝
+        st3 = PersistentTaskState("task-3", "always fail", max_steps=10,
+                                  token_budget=50, thinking_level="medium")
+        rt3 = PersistentLongHorizonRuntime(
+            st3, planner2, executor2,
+            lambda s, step, r: {"passed": False, "done": False, "reason": "no"},
+            max_consecutive_failures=2,
+        )
+        res3 = rt3.run()
+        self.assertEqual(res3["status"], "failed")
+        self.assertEqual(res3["step_count"], 2)
+        with self.assertRaises(ValueError):
+            PersistentTaskState("x", "goal", thinking_level="invalid")
